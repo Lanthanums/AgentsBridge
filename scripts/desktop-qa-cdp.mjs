@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
+const listenerTimeoutMs = 30000;
 
 export function desktopDebugEndpoint(endpoint, port) {
   const prefix = `ws://127.0.0.1:${port}/`;
@@ -19,18 +20,18 @@ export function desktopDebugEndpoint(endpoint, port) {
   return endpoint;
 }
 
-async function loopbackListeners(field, value, signal) {
+async function loopbackListeners(field, value, signal = AbortSignal.timeout(listenerTimeoutMs)) {
   assert.ok(Number.isSafeInteger(value) && value > 0, "Invalid desktop listener lookup");
   // MSFT_NetTCPConnection state 2 means Listen.
   const filter = `LocalAddress = '127.0.0.1' AND State = 2 AND ${field} = ${value}`;
   const command = `Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "${filter}" -ErrorAction Stop | Select-Object LocalPort,OwningProcess | ConvertTo-Json -Compress`;
   const { stdout } = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
-    windowsHide: true, timeout: 5000, signal,
+    windowsHide: true, signal,
   });
   return [].concat(JSON.parse(stdout.trim() || "[]"));
 }
 
-export async function readDesktopDebugEndpoint(pid, signal = AbortSignal.timeout(10000)) {
+export async function readDesktopDebugEndpoint(pid, signal = AbortSignal.timeout(listenerTimeoutMs)) {
   let port;
   while (port === undefined) {
     signal.throwIfAborted();

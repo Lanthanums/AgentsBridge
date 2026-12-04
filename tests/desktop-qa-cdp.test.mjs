@@ -45,7 +45,7 @@ for (const port of [0, 10080]) {
 
 test("desktop CDP discovery rejects HTTP errors, redirects, and protocol switches", {
   skip: process.platform !== "win32",
-  timeout: 30000,
+  timeout: 90000,
 }, async (t) => {
   const paths = [];
   let status = 503;
@@ -60,13 +60,13 @@ test("desktop CDP discovery rejects HTTP errors, redirects, and protocol switche
   status = 302;
   await assert.rejects(readDesktopDebugEndpoint(process.pid), /returned HTTP 302/);
   status = 101;
-  await assert.rejects(readDesktopDebugEndpoint(process.pid, AbortSignal.timeout(4000)), /returned HTTP 101/);
+  await assert.rejects(readDesktopDebugEndpoint(process.pid), /returned HTTP 101/);
   assert.deepEqual(paths, ["/json/version", "/json/version", "/json/version"]);
 });
 
 test("desktop CDP discovery aborts after receiving a partial response", {
   skip: process.platform !== "win32",
-  timeout: 12000,
+  timeout: 45000,
 }, async (t) => {
   const controller = new AbortController();
   const partial = Promise.withResolvers();
@@ -76,7 +76,7 @@ test("desktop CDP discovery aborts after receiving a partial response", {
     response.write('{"webSocketDebuggerUrl":', partial.resolve);
   });
   const reason = new Error("fixture cancelled during response");
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  const signal = AbortSignal.any([controller.signal, t.signal]);
   const reading = readDesktopDebugEndpoint(process.pid, signal);
   const outcome = assert.rejects(reading, (error) => error === reason);
 
