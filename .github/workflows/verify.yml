@@ -18,7 +18,13 @@ jobs:
         run: node -e "require('electron')"
       - run: npm run check:architecture
       - run: npm run build
-      - run: npm test
+      - name: Run Windows tests with a canonical temporary directory
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalAddress = '127.0.0.1' AND State = 2" | Out-Null
+          node --test --test-concurrency=1 tests/*.test.mjs
       - run: npm run package
       - name: Verify paging in the staged Electron application
         timeout-minutes: 5
