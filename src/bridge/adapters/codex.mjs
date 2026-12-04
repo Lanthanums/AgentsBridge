@@ -1,7 +1,31 @@
-import { Adapter, isolatedCodexArgs } from "./base.mjs";
+import { readFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { Adapter } from "./base.mjs";
+import { readCodexModels } from "./codex-models.mjs";
+import { codexMessageTurnId, runCodexTurn } from "./codex-turn.mjs";
 import { Rpc } from "../process.mjs";
-import { normalizeExecution } from "../execution-options.mjs";
+import { normalizeExecution } from "../agents.mjs";
+import { readAppManifest } from "../version.mjs";
+
+export function isolatedCodexArgs() {
+  const file = join(homedir(), ".codex/config.toml");
+  const names = existsSync(file)
+    ? [
+        ...readFileSync(file, "utf8").matchAll(
+          /^\[mcp_servers\.([^\.\]]+)\]/gm,
+        ),
+      ].map((m) => m[1])
+    : [];
+  return names.flatMap((n) => ["-c", `mcp_servers.${n}.enabled=false`]);
+}
+
 export class CodexAdapter extends Adapter {
+  #models;
+  #configuredModel;
+  #configurationAttempt = 0;
+  #appliedConfiguration = 0;
+
   constructor(spec) {
     super("codex", spec, {
       persistent: true,
@@ -11,68 +35,31 @@ export class CodexAdapter extends Adapter {
   }
   async start({ cwd, sessionId, env = {}, mcpServers = [] }) {
     this.cwd = cwd;
-    this.rpc = new Rpc(
-      this.spec,
-      ["app-server", "--stdio", ...isolatedCodexArgs()],
-      { cwd, env },
-    );
+    const args = ["app-server", "--stdio", ...isolatedCodexArgs()];
+    this.rpc = new Rpc(this.launchSpec, args, { cwd, env });
     this.emitEvent("process_started", { pid: this.rpc.child.pid });
     this.rpc.on("message", (m) => {
       const p = m.params || {};
       if (p.threadId && this.sessionId && p.threadId !== this.sessionId) return;
-      this.emitEvent("native", m);
-      if (m.method === "item/agentMessage/delta")
-        this.emitEvent("text", { text: p.delta, incremental: true });
-      if (m.method === "item/started" && p.item?.type === "commandExecution")
-        this.emitEvent("tool", {
-          toolCallId: p.item.id,
-          title: p.item.command,
-          command: p.item.command,
-          status: "in_progress",
-        });
-      if (m.method === "item/completed" && p.item?.type === "commandExecution")
-        this.emitEvent("tool", {
-          toolCallId: p.item.id,
-          title: p.item.command,
-          command: p.item.command,
-          status: "completed",
-          exit_code: p.item.exitCode,
-          output: p.item.aggregatedOutput,
-        });
-      if (m.method === "item/commandExecution/outputDelta")
-        this.emitEvent("tool_output", { toolCallId: p.itemId, text: p.delta });
-      if (m.method === "thread/tokenUsage/updated") {
-        this.usage = p.tokenUsage?.last || p.tokenUsage;
-        this.emitEvent("usage", {
-          ...this.usage,
-          tokens: this.usage?.totalTokens,
-          cost_usd: null,
-          source: "Codex tokenUsage/last",
-        });
-      }
+      if (!codexMessageTurnId(m)) this.emitEvent("native", m);
       if (m.id !== undefined) {
         // Explicit never-ask policy; unexpected prompts fail closed.
-        void this.rpc.write({
-          jsonrpc: "2.0",
-          id: m.id,
+        this.rpc.respond(m.id, {
           error: {
             code: -32000,
             message: "Unattended adapter disallows interactive request",
           },
         });
       }
-      if (m.method === "turn/completed" && this.turnDone) {
-        this.turnDone(p.turn);
-      }
     });
     this.rpc.on("dead", (error) => {
-      this.failTurn?.(error);
+      this.turnId = null;
       this.emitEvent("process_exit", { error: error.message });
     });
     await this.rpc.request(
       "initialize",
       {
-        clientInfo: { name: "agentsbridge", version: "1.0.0" },
+        clientInfo: { name: "agentsbridge", version: readAppManifest().version },
         capabilities: { experimentalApi: true },
       },
       30000,
@@ -105,7 +92,7 @@ export class CodexAdapter extends Adapter {
         `RESUME_ID_MISMATCH expected=${sessionId} returned=${s.thread.id}`,
       );
     this.sessionId = s.thread.id;
-    this.currentModel = s.model;
+    this.#configuredModel = s.model || s.thread.model;
     this.emitEvent("session", {
       session_id: this.sessionId,
       resumed: Boolean(sessionId),
@@ -114,80 +101,117 @@ export class CodexAdapter extends Adapter {
     return this.sessionId;
   }
   async configure(execution = {}) {
-    this.execution = normalizeExecution(execution);
-    if (!Object.keys(this.execution).length) return;
-    if (!this.models) {
-      this.models = [];
-      let cursor;
-      do {
-        const page = await this.rpc.request("model/list", {
-          limit: 100,
-          includeHidden: false,
-          ...(cursor ? { cursor } : {}),
-        });
-        this.models.push(...page.data);
-        cursor = page.nextCursor;
-      } while (cursor);
+    execution = normalizeExecution(execution);
+    const attempt = ++this.#configurationAttempt;
+    if (Object.keys(execution).length) {
+      this.#models ??= readCodexModels(this.rpc).then(
+        (models) => { this.#models = models; },
+        (error) => { this.#models = undefined; throw error; },
+      );
+      await this.#models;
+      this.#turnExecution(execution);
     }
-    const model =
-      this.models.find(
-        (m) => m.model === (execution.model || this.currentModel),
-      ) || (!execution.model ? this.models.find((m) => m.isDefault) : null);
-    if (!model) throw new Error(`UNSUPPORTED_MODEL: ${execution.model}`);
+    if (attempt > this.#appliedConfiguration) {
+      this.#appliedConfiguration = attempt;
+      this.execution = execution;
+    }
+  }
+
+  #turnExecution(execution) {
+    if (this.rpc.terminalError) throw this.rpc.terminalError;
+    if (!Object.keys(execution).length) return execution;
+    const models = this.#models;
+    if (!Array.isArray(models)) throw new Error("CODEX_EXECUTION_UNVERIFIED");
+    const expectedModel = execution.model || this.#configuredModel;
+    const model = expectedModel
+      ? models.find((entry) => entry.model === expectedModel)
+      : models.find((entry) => entry.isDefault);
+    if (!model) throw new Error(`UNSUPPORTED_MODEL: ${expectedModel}`);
     if (
       execution.reasoning_effort &&
-      !model.supportedReasoningEfforts.some(
-        (e) => e.reasoningEffort === execution.reasoning_effort,
+      !model.supportedReasoningEfforts?.some(
+        (effort) => effort.reasoningEffort === execution.reasoning_effort,
       )
     )
-      throw new Error(
-        `UNSUPPORTED_REASONING_EFFORT: ${execution.reasoning_effort}`,
-      );
+      throw new Error(`UNSUPPORTED_REASONING_EFFORT: ${execution.reasoning_effort}`);
+    // A legacy thread response can omit the configured model. Send the directory
+    // default in that case so the effort is applied to the model we checked.
+    return expectedModel ? execution : { ...execution, model: model.model };
   }
+
   async send(task) {
     if (this.busy) throw new Error("CLI_SESSION_BUSY");
     this.busy = true;
-    this.usage = null;
+    this.turnId = null;
+    const requested = { ...this.execution };
+    let usage;
     let text = "";
-    const listener = (e) => {
-      if (e.type === "text") text += e.data.text;
+    const onUpdate = (message) => {
+      const { method, params } = message;
+      if (method === "turn/completed") this.turnId = null;
+      this.emitEvent("native", message);
+      if (method === "item/agentMessage/delta") {
+        text += params.delta;
+        this.emitEvent("text", { text: params.delta, incremental: true });
+      }
+      if (method === "item/started" && params.item?.type === "commandExecution")
+        this.emitEvent("tool", {
+          toolCallId: params.item.id,
+          title: params.item.command,
+          command: params.item.command,
+          status: "in_progress",
+        });
+      if (method === "item/completed" && params.item?.type === "commandExecution")
+        this.emitEvent("tool", {
+          toolCallId: params.item.id,
+          title: params.item.command,
+          command: params.item.command,
+          status: "completed",
+          exit_code: params.item.exitCode,
+          output: params.item.aggregatedOutput ?? undefined,
+        });
+      if (method === "item/commandExecution/outputDelta")
+        this.emitEvent("tool_output", { toolCallId: params.itemId, text: params.delta });
+      if (method === "thread/tokenUsage/updated") {
+        usage = params.tokenUsage?.last || params.tokenUsage;
+        this.emitEvent("usage", {
+          ...usage,
+          tokens: usage?.totalTokens,
+          cost_usd: null,
+          source: "Codex tokenUsage/last",
+        });
+      }
     };
-    this.on("event", listener);
     try {
-      const done = new Promise((resolve, reject) => {
-        this.turnDone = (turn) => {
-          turn.status === "completed"
-            ? resolve(turn)
-            : reject(
-                new Error(
-                  `Codex ${turn.status}: ${JSON.stringify(turn.error)}`,
-                ),
-              );
-        };
-        this.failTurn = reject;
-      });
-      done.catch(() => {});
-      const started = await this.rpc.request(
-        "turn/start",
+      const applied = this.#turnExecution(requested);
+      const { turn } = await runCodexTurn(
+        this.rpc,
         {
           threadId: this.sessionId,
           input: [{ type: "text", text: task }],
           approvalPolicy: "never",
-          ...(this.execution?.model ? { model: this.execution.model } : {}),
-          ...(this.execution?.reasoning_effort
-            ? { effort: this.execution.reasoning_effort }
+          ...(applied.model ? { model: applied.model } : {}),
+          ...(applied.reasoning_effort
+            ? { effort: applied.reasoning_effort }
             : {}),
         },
-        60000,
+        {
+          requestTimeout: 60000,
+          onUpdate,
+          onStarted: (turnId, active) => {
+            this.turnId = active ? turnId : null;
+            if (applied.model) this.#configuredModel = applied.model;
+            if (Object.keys(applied).length)
+              this.emitEvent("execution", {
+                requested,
+                applied,
+                verification: "Codex turn/start parameters",
+              });
+          },
+        },
       );
-      this.turnId = started.turn.id;
-      if (this.execution && Object.keys(this.execution).length)
-        this.emitEvent("execution", {
-          requested: this.execution,
-          applied: this.execution,
-          verification: "Codex turn/start parameters",
-        });
-      const turn = await done;
+      if (turn.status !== "completed")
+        throw new Error(`Codex ${turn.status}: ${JSON.stringify(turn.error)}`);
       text =
         turn.items
           ?.filter((i) => i.type === "agentMessage")
@@ -197,27 +221,22 @@ export class CodexAdapter extends Adapter {
         text,
         session_id: this.sessionId,
         usage: {
-          ...this.usage,
-          tokens: this.usage?.totalTokens ?? null,
+          ...usage,
+          tokens: usage?.totalTokens ?? null,
           cost_usd: null,
         },
       };
     } finally {
       this.busy = false;
-      this.turnDone = null;
-      this.failTurn = null;
-      this.off("event", listener);
+      this.turnId = null;
     }
   }
-  async interrupt() {
-    if (this.turnId && !this.rpc?.dead)
-      void this.rpc
-        .request(
-          "turn/interrupt",
-          { threadId: this.sessionId, turnId: this.turnId },
-          1000,
-        )
-        .catch(() => {});
-    await this.destroy();
+  notifyInterrupt() {
+    if (this.rpc && !this.rpc.dead && this.turnId)
+      return this.rpc.request(
+        "turn/interrupt",
+        { threadId: this.sessionId, turnId: this.turnId },
+        1000,
+      );
   }
 }

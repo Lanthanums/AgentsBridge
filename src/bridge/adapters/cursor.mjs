@@ -1,12 +1,11 @@
-import { JsonlAdapter } from "./base.mjs";
+import { Adapter } from "./base.mjs";
+import { launchCursorTurn } from "./cursor-turn.mjs";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import {
-  modelOptions,
-  normalizeExecution,
-  resolveCursorExecution,
-} from "../execution-options.mjs";
+import { createModelCatalog } from "../execution-options.mjs";
+import { resolveCursorExecution } from "../cursor-models.mjs";
+import { normalizeExecution } from "../agents.mjs";
 export function bulkGrokExecution(models) {
   const families = models
     .filter((model) => /^(?:cursor-)?grok-\d+(?:\.\d+)*$/i.test(model.id))
@@ -25,41 +24,88 @@ export function bulkGrokExecution(models) {
     "CURSOR_LOW_EFFORT_GROK_UNAVAILABLE: choose an explicit model or use another worker",
   );
 }
-export class CursorAdapter extends JsonlAdapter {
-  constructor(spec, { model } = {}) {
+export class CursorAdapter extends Adapter {
+  #modelCatalog;
+  #lifetime = new AbortController();
+  #catalogRead;
+  #catalogCleanupFailure;
+  #configuration;
+  #turn;
+
+  constructor(spec, { model, modelCatalog = createModelCatalog() } = {}) {
     super("cursor", spec, {
       persistent: false,
       interrupt: "tree",
       token_delta: true,
       probed: false,
     });
-    this.model = model;
+    if (model) this.#configuration = { model };
+    this.#modelCatalog = modelCatalog;
+  }
+
+  get acceptsMcpBinding() {
+    return this.#turn?.active ?? false;
+  }
+
+  get child() {
+    return this.#turn?.child;
   }
   async configure(execution = {}, { routing } = {}) {
+    const { signal } = this.#lifetime;
+    signal.throwIfAborted();
     execution = normalizeExecution(execution);
     const bulkDefault =
       routing?.selected === "cursor" && !Object.keys(execution).length;
     if (!bulkDefault && !Object.keys(execution).length) {
-      this.model = undefined;
+      this.#configuration = undefined;
       return;
     }
     if (!bulkDefault && !execution.model)
       throw new Error("MODEL_REQUIRED_FOR_CURSOR_EFFORT");
-    const catalog = await modelOptions({
+    const read = this.#modelCatalog.query({
       to: "cursor",
       cwd: this.cwd,
       specs: { cursor: this.spec },
+    }, {
+      signal,
+      onCleanupFailure: (failure) => { this.#catalogCleanupFailure = failure; },
     });
-    if (bulkDefault) execution = bulkGrokExecution(catalog.models);
-    this.model = resolveCursorExecution(catalog.models, execution);
-    this.emitEvent("execution", {
-      requested: execution,
-      applied: {
-        model: this.model,
-        reasoning_effort: execution.reasoning_effort,
-      },
-      verification: "CLI --model argument",
-    });
+    this.#catalogRead = read;
+    try {
+      const catalog = await read;
+      signal.throwIfAborted();
+      if (bulkDefault) execution = bulkGrokExecution(catalog.models);
+      this.#configuration = {
+        model: resolveCursorExecution(catalog.models, execution),
+        requested: execution,
+      };
+    } finally {
+      if (this.#catalogRead === read) this.#catalogRead = undefined;
+    }
+  }
+
+  async destroy() {
+    const [catalog, native] = await Promise.allSettled([
+      this.#disposeCatalogRead(),
+      super.destroy(),
+    ]);
+    if (native.status === "rejected") throw native.reason;
+    if (catalog.status === "rejected") throw catalog.reason;
+  }
+
+  async #disposeCatalogRead() {
+    const read = this.#catalogRead;
+    this.#lifetime.abort();
+    if (this.#catalogCleanupFailure) {
+      await this.#catalogCleanupFailure.retry();
+      this.#catalogCleanupFailure = undefined;
+      return;
+    }
+    try {
+      await read;
+    } catch {
+      if (this.#catalogCleanupFailure) throw this.#catalogCleanupFailure.error;
+    }
   }
   async start(options) {
     if (options.sessionId) {
@@ -75,9 +121,12 @@ export class CursorAdapter extends JsonlAdapter {
       )
         throw new Error(`RESUME_NOT_FOUND: ${options.sessionId}`);
     }
-    return super.start(options);
+    this.cwd = options.cwd;
+    this.sessionId = options.sessionId || null;
+    this.env = options.env || {};
+    return this.sessionId;
   }
-  args(task) {
+  #args(task, model) {
     if (!this.capabilities.probed)
       throw new Error("CURSOR_CAPABILITIES_UNVERIFIED");
     return [
@@ -90,73 +139,44 @@ export class CursorAdapter extends JsonlAdapter {
       "--approve-mcps",
       "--sandbox",
       "disabled",
-      ...(this.model ? ["--model", this.model] : []),
+      ...(model ? ["--model", model] : []),
       ...(this.sessionId ? [`--resume=${this.sessionId}`] : []),
       task,
     ];
   }
-  parse(e) {
-    const out = [];
-    if (e.type === "system" && e.session_id)
-      out.push({ type: "session", data: { session_id: e.session_id } });
-    if (e.type === "assistant")
-      out.push({
-        type: "text",
-        data: {
-          text:
-            e.message?.content
-              ?.filter?.((c) => c.type === "text")
-              .map((c) => c.text)
-              .join("") ||
-            e.text ||
-            "",
-          incremental: e.timestamp_ms != null,
+  async send(task) {
+    const liveChild = this.child?.pid && this.child.exitCode === null && !this.child.signalCode;
+    if (this.busy || liveChild) throw new Error("CLI_SESSION_BUSY");
+    this.busy = true;
+    try {
+      const configuration = this.#configuration;
+      const args = this.#args(task, configuration?.model);
+      const { signal } = this.#lifetime;
+      const turn = launchCursorTurn(this.launchSpec, args, {
+        cwd: this.cwd,
+        env: this.env,
+        priorSession: this.sessionId,
+        signal,
+        emit: (type, data) => {
+          if (type === "session") this.sessionId = data.session_id;
+          this.emitEvent(type, data);
+          if (type === "session" && configuration?.requested && !signal.aborted)
+            this.emitEvent("execution", {
+              requested: { ...configuration.requested },
+              applied: {
+                model: configuration.model,
+                reasoning_effort: configuration.requested.reasoning_effort,
+              },
+              verification: "CLI --model argument",
+            });
         },
       });
-    if (e.type === "tool_call") {
-      const shell = e.tool_call?.shellToolCall,
-        result = shell?.result?.success || shell?.result?.error;
-      out.push({
-        type: "tool",
-        data: {
-          ...e,
-          toolCallId: e.call_id || e.tool_call_id,
-          status: e.subtype === "completed" ? "completed" : "in_progress",
-          command: shell?.args?.command,
-          exit_code: result?.exitCode ?? null,
-          output: result?.interleavedOutput ?? result?.stdout ?? shell?.result,
-        },
-      });
+      this.#turn = turn;
+      void turn.result.catch(() => {});
+      this.emitEvent("process_started", { pid: turn.child.pid });
+      return await turn.result;
+    } finally {
+      this.busy = false;
     }
-    if (e.type === "result") {
-      if (e.is_error) throw new Error(`CURSOR_RESULT_ERROR: ${e.result}`);
-      const u = e.usage || {};
-      const tokens =
-        u.totalTokens ??
-        (u.inputTokens != null && u.outputTokens != null
-          ? u.inputTokens +
-            u.outputTokens +
-            (u.cacheReadTokens || 0) +
-            (u.cacheWriteTokens || 0)
-          : null);
-      out.push(
-        { type: "text", data: { text: e.result || "", incremental: false } },
-        {
-          type: "usage",
-          data: {
-            ...u,
-            tokens,
-            tokens_basis:
-              u.totalTokens != null
-                ? "native total"
-                : "reported input + output + cache-read + cache-write",
-            cost_usd: e.total_cost_usd ?? null,
-            duration_ms: e.duration_ms,
-            source: "Cursor result",
-          },
-        },
-      );
-    }
-    return out;
   }
 }

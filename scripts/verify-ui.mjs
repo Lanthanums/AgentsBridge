@@ -1,23 +1,97 @@
 import { _electron as electron } from "playwright";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { cpus } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { projectRoot } from "../src/bridge/discover.mjs";
-const installed = process.argv.includes("--installed");
-const executablePath = installed
-  ? join(process.env.LOCALAPPDATA, "Programs/AgentsBridge/AgentsBridge.exe")
-  : undefined;
-const launchArgs = installed
-  ? ["--replay", "--qa"]
-  : [projectRoot, "--replay", "--qa"];
-const output = join(
-  projectRoot,
-  installed ? "outputs/installed-ui-qa" : "outputs/ui-qa",
-);
+import { dockMetrics } from "../src/desktop/window.mjs";
+import { desktopIpcChannels } from "../src/desktop/ipc-contract.mjs";
+import { desktopRequests } from "../src/desktop/request-contract.mjs";
+import { loadDesktopQaFixtureEvent, resolveDesktopQaTarget, verifyDesktopQaWindow } from "./desktop-qa-target.mjs";
+import { closeDesktopQaResources, completeDesktopQaReport, recordDesktopQaFailure, runDesktopQaPhases } from "./desktop-qa-report.mjs";
+const args = process.argv.slice(2);
+const presentationOnly = args[0] === "--presentation-only";
+const desktop = resolveDesktopQaTarget({
+  args: presentationOnly ? args.slice(1) : args,
+  outputName: presentationOnly ? "ui-presentation" : "ui-qa",
+  installedOutputName: presentationOnly ? "installed-ui-presentation" : "installed-ui-qa",
+});
+const { executablePath, appPath, launchPrefix: appArgs } = desktop;
+const fixtureRoot = join(appPath, "fixtures");
+const scope = presentationOnly ? "presentation" : "full";
+
+function replayFixture(events, name) {
+  const fixture = join(mkdtempSync(join(tmpdir(), "ab-ui-replay-")), name);
+  writeFileSync(fixture, events.map((event) => JSON.stringify(event)).join("\n") + "\n");
+  return fixture;
+}
+
+function targetReplayEvents() {
+  const replay = readFileSync(join(fixtureRoot, "ui-replay.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map(JSON.parse);
+  const attachment = (path) => join(fixtureRoot, win32.basename(path));
+  for (const { type, data } of replay) {
+    if (type === "collaboration.started") data.cwd = fixtureRoot;
+    if (type === "handoff.generated" || type === "artifact.delivered")
+      data.path = attachment(data.path);
+    if (type === "command.completed" && data.output_ref?.path)
+      data.output_ref.path = attachment(data.output_ref.path);
+  }
+  return replay;
+}
+
+function addFourthParticipant(all, createEvent) {
+  for (const event of all) if (event.seq >= 15) event.seq += 3;
+  const base = {
+    time: "2026-11-04T07:33:43.924Z",
+    project_id: "replay-project",
+    collab_id: "replay-parser",
+    epoch: 1,
+  };
+  all.push(
+    createEvent({
+      ...base,
+      seq: 15,
+      id: "replay-cursor-joined",
+      type: "participant.joined",
+      data: { agent: "cursor" },
+    }),
+    createEvent({
+      ...base,
+      seq: 16,
+      id: "replay-cursor-state",
+      agent: "cursor",
+      type: "agent.state",
+      data: { state: "working", progress: "检查四人布局边界" },
+    }),
+    createEvent({
+      ...base,
+      seq: 17,
+      id: "replay-cursor-message",
+      task_id: "replay-task-cursor",
+      type: "message.sent",
+      data: {
+        from: "cursor",
+        to: "codex",
+        type: "request",
+        body: "请确认四人布局没有出界。",
+      },
+    }),
+  );
+  return all.sort((a, b) => a.seq - b.seq);
+}
+const output = desktop.output;
 mkdirSync(output, { recursive: true });
 const checks = [];
+const sessions = [];
+const reportPath = join(output, "report.json");
+writeFileSync(reportPath, JSON.stringify({ ok: false, ...desktop.report, scope, checks, sessions }, null, 2));
+const nativeInput = [];
+let pointerHeld = false;
 let animationMetrics, dragMetrics, contrast;
 async function assertIconsCentered(page) {
   const offsets = await page.locator(".node-disc").evaluateAll((nodes) =>
@@ -37,28 +111,132 @@ async function assertIconsCentered(page) {
   if (misaligned.length)
     throw new Error(`Misaligned agent icons: ${JSON.stringify(misaligned)}`);
 }
-async function moveSystemPointer(app, x, y, button = 0, absolute = false) {
-  const point = absolute
-    ? { x, y }
-    : await app.evaluate(
-        ({ BrowserWindow, screen }, point) => {
-          const bounds = BrowserWindow.getAllWindows()[0].getBounds();
-          return screen.dipToScreenPoint({
-            x: Math.round(bounds.x + point.x),
-            y: Math.round(bounds.y + point.y),
-          });
-        },
-        { x, y },
-      );
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-Command",
-      `Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class PointerQA { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra); }'; [PointerQA]::SetProcessDPIAware() | Out-Null; [PointerQA]::SetCursorPos(${point.x},${point.y}) | Out-Null; [PointerQA]::mouse_event(${button},0,0,0,[UIntPtr]::Zero)`,
-    ],
-    { windowsHide: true },
+function runNativeInput(action, options = {}) {
+  const entry = { action, ...options, at: new Date().toISOString() };
+  nativeInput.push(entry);
+  try {
+    execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-File",
+        join(projectRoot, "scripts/native-input-qa.ps1"),
+        "-Action",
+        action,
+        ...Object.entries(options).flatMap(([key, value]) => [`-${key}`, String(value)]),
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" },
+    );
+    entry.ok = true;
+  } catch (cause) {
+    entry.ok = false;
+    entry.error = cause.stderr?.trim() || cause.message;
+    throw new Error(`Native input ${action} failed: ${entry.error}`, { cause });
+  }
+}
+
+function fixturePoint(app, x, y) {
+  return app.evaluate(
+    ({ BrowserWindow, screen }, point) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const bounds = window.getBounds();
+      const physical = screen.dipToScreenPoint({
+        x: Math.round(bounds.x + point.x),
+        y: Math.round(bounds.y + point.y),
+      });
+      return {
+        X: physical.x,
+        Y: physical.y,
+        WindowHandle: window.getNativeWindowHandle().readBigUInt64LE().toString(),
+      };
+    },
+    { x, y },
   );
+}
+
+function setSystemPointer(point, button = "Move") {
+  runNativeInput("Pointer", { ...point, Button: button });
+  if (button === "Down" || button === "Up") pointerHeld = button === "Down";
+}
+
+async function moveSystemPointer(app, x, y, button) {
+  setSystemPointer(await fixturePoint(app, x, y), button);
+}
+
+function dockedBallPoint(app) {
+  return app.evaluate(({ BrowserWindow, screen }, { size, visible }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    const bounds = window.getBounds();
+    const y = Math.round(bounds.y + size / 2);
+    const area = screen.getDisplayNearestPoint({ x: bounds.x, y }).workArea;
+    // This point is inside both the collapsed ball and its wider preview.
+    const point = screen.dipToScreenPoint({
+      x: Math.round(area.x + area.width - visible / 2),
+      y,
+    });
+    return {
+      X: point.x,
+      Y: point.y,
+      WindowHandle: window.getNativeWindowHandle().readBigUInt64LE().toString(),
+    };
+  }, dockMetrics);
+}
+
+async function pressDockedBall(app, page, button) {
+  // Hover may expand the native window. Begin the gesture on the shared visible strip.
+  setSystemPointer(await dockedBallPoint(app));
+  await page.locator(".dock-ball-shell.preview").waitFor();
+  await settled(page);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].moveTop());
+  setSystemPointer(await dockedBallPoint(app), button);
+}
+
+async function verifySession(phase, launchOptions, verify) {
+  let app, result, failure, diagnostics;
+  const details = { ...desktop.report, scope, phase, checks, sessions, nativeInput };
+  try {
+    const options = await launchOptions();
+    app = await electron.launch(options);
+    const page = await app.firstWindow();
+    const identity = { phase, renderer_errors: [] };
+    sessions.push(identity);
+    page.on("pageerror", (error) => identity.renderer_errors.push(error.message));
+    await verifyDesktopQaWindow(desktop, app, page, identity);
+    result = await verify(app, page, options.env.AGENTSBRIDGE_HOME);
+    if (identity.renderer_errors.length) throw new Error(identity.renderer_errors.join("\n"));
+  } catch (error) {
+    failure = { error };
+    recordDesktopQaFailure(reportPath, details, error);
+  }
+  const cleanupErrors = await closeDesktopQaResources(() => {
+    if (!pointerHeld) return;
+    runNativeInput("Release");
+    pointerHeld = false;
+  });
+  const failed = failure || cleanupErrors.length;
+  const firstError = failure ? failure.error : cleanupErrors[0];
+  if (failed && app) {
+    try {
+      diagnostics = await Promise.race([
+        app.evaluate(({ BrowserWindow, screen }) => {
+          const pointer = screen.getCursorScreenPoint();
+          return {
+            bounds: BrowserWindow.getAllWindows()[0]?.getBounds(),
+            pointer,
+            physicalPointer: screen.dipToScreenPoint(pointer),
+            drag: globalThis.dragTrace?.slice(-16),
+          };
+        }),
+        delay(1500, { error: "Electron window diagnostics timed out" }, { ref: false }),
+      ]);
+      console.error(JSON.stringify(diagnostics));
+    } catch (error) {
+      diagnostics = { error: error?.message ?? String(error) };
+    }
+  }
+  if (failed) recordDesktopQaFailure(reportPath, { ...details, diagnostics }, firstError);
+  cleanupErrors.push(...await closeDesktopQaResources(() => app?.close()));
+  return { result, failure, cleanupErrors, diagnostics };
 }
 async function settled(page) {
   for (let n = 0; n < 80; n++) {
@@ -84,34 +262,9 @@ async function checkWheel(page, nativeApp) {
   const stage = await page.locator(".graph-stage").boundingBox();
   const point = { x: stage.x + 12, y: stage.y + 12 };
   if (nativeApp) {
-    const physical = await nativeApp.evaluate(
-      ({ BrowserWindow, screen }, p) => {
-        const b = BrowserWindow.getAllWindows()[0].getBounds();
-        return screen.dipToScreenPoint({
-          x: Math.round(b.x + p.x),
-          y: Math.round(b.y + p.y),
-        });
-      },
-      point,
-    );
+    const physical = await fixturePoint(nativeApp, point.x, point.y);
     for (const delta of [-120, 120]) {
-      execFileSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-File",
-          join(projectRoot, "scripts/native-input-qa.ps1"),
-          "-Action",
-          "Wheel",
-          "-X",
-          String(physical.x),
-          "-Y",
-          String(physical.y),
-          "-DeltaY",
-          String(delta),
-        ],
-        { windowsHide: true },
-      );
+      runNativeInput("Wheel", { ...physical, DeltaY: delta });
       await page.waitForTimeout(90);
       const top = await area.evaluate((el) => el.scrollTop);
       if (delta < 0 && top < 2)
@@ -131,21 +284,13 @@ async function checkWheel(page, nativeApp) {
       throw new Error("Upward wheel failed after resize");
   }
 }
-const env = {
-  ...process.env,
-  AGENTSBRIDGE_HOME: mkdtempSync(join(tmpdir(), "ab-ui-")),
-};
-delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
-  executablePath,
-  args: launchArgs,
-  env,
-  timeout: 30000,
-});
-try {
-  const page = await app.firstWindow();
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
+function isolatedEnvironment(prefix) {
+  const env = { ...process.env, AGENTSBRIDGE_HOME: mkdtempSync(join(tmpdir(), prefix)) };
+  delete env.ELECTRON_RUN_AS_NODE;
+  return env;
+}
+
+async function verifyReplay(app, page, home) {
   await page.getByRole("heading", { name: "AgentsBridge" }).waitFor();
   await page
     .getByRole("button", { name: /查看 .* 动态/ })
@@ -210,57 +355,13 @@ try {
   checks.push("fixed message/command details");
   await page.screenshot({ path: join(output, "02-details.png") });
   await page.getByLabel("关闭详情").click();
-  await page.evaluate(() => window.bridge.request("replayNext", { count: 1 }));
+  await page.evaluate((method) => window.bridge.request(method, { count: 1 }), desktopRequests.replayNext);
   await page.getByRole("button", { name: "查看 Kimi 动态" }).waitFor();
   checks.push("third participant joins");
-  await page.evaluate(() => window.bridge.request("replayNext", { count: 5 }));
+  await page.evaluate((method) => window.bridge.request(method, { count: 5 }), desktopRequests.replayNext);
   await page.getByText("审查说明.md", { exact: true }).first().waitFor();
   await page.screenshot({ path: join(output, "03-three-agents.png") });
-  await app.evaluate(() => {
-    const all = globalThis.replayAll;
-    for (const event of all) if (event.seq >= 15) event.seq += 3;
-    const base = {
-      schema_version: 2,
-      time: "2026-11-04T07:33:43.924Z",
-      project_id: "replay-project",
-      collab_id: "replay-parser",
-      epoch: 1,
-      task_id: null,
-      agent: null,
-    };
-    all.push(
-      {
-        ...base,
-        seq: 15,
-        id: "replay-cursor-joined",
-        type: "participant.joined",
-        data: { agent: "cursor" },
-      },
-      {
-        ...base,
-        seq: 16,
-        id: "replay-cursor-state",
-        agent: "cursor",
-        type: "agent.state",
-        data: { state: "working", progress: "检查四人布局边界" },
-      },
-      {
-        ...base,
-        seq: 17,
-        id: "replay-cursor-message",
-        task_id: "replay-task-cursor",
-        type: "message.sent",
-        data: {
-          from: "cursor",
-          to: "codex",
-          type: "request",
-          body: "请确认四人布局没有出界。",
-        },
-      },
-    );
-    all.sort((a, b) => a.seq - b.seq);
-  });
-  await page.evaluate(() => window.bridge.request("replayNext", { count: 3 }));
+  await page.evaluate((method) => window.bridge.request(method, { count: 3 }), desktopRequests.replayNext);
   await page.getByRole("button", { name: "查看 Cursor 动态" }).waitFor();
   await assertIconsCentered(page);
   checks.push("all four agent icons remain centered in compact grid");
@@ -430,19 +531,7 @@ try {
       .readBigUInt64LE()
       .toString(),
   );
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-File",
-      join(projectRoot, "scripts/native-input-qa.ps1"),
-      "-Action",
-      "Resize",
-      "-WindowHandle",
-      hwnd,
-    ],
-    { windowsHide: true },
-  );
+  runNativeInput("Resize", { WindowHandle: hwnd });
   const nativeAfter = await app.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows()[0].getBounds(),
   );
@@ -692,7 +781,7 @@ try {
   await settled(page);
   await page.screenshot({ path: join(output, "08-dock-active.png") });
   // Click opens the note directly; no intermediate mode or second click.
-  await page.getByLabel("打开协作便签").click({ position: { x: 12, y: 22 } });
+  await pressDockedBall(app, page, "Click");
   await page.getByRole("heading", { name: "AgentsBridge" }).waitFor();
   checks.push(
     "ball hover reveals status, leaving collapses, single click opens note",
@@ -713,14 +802,19 @@ try {
   );
   const handle = page.getByLabel("拖动悬浮条");
   const box = await handle.boundingBox();
-  const beforeDrag = await app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows()[0].getBounds(),
-  );
+  const beforeDrag = await app.evaluate(({ BrowserWindow, screen }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    const bounds = window.getBounds();
+    const { workArea } = screen.getDisplayMatching(bounds);
+    // Start the sweep away from the default top-right position of other notes.
+    window.setPosition(bounds.x, Math.round(workArea.y + (workArea.height - bounds.height) / 2));
+    return window.getBounds();
+  });
   await moveSystemPointer(
     app,
     box.x + box.width / 2,
     box.y + box.height / 2,
-    2,
+    "Down",
   );
   await page.waitForTimeout(1800);
   const held = await app.evaluate(({ BrowserWindow }) => {
@@ -741,35 +835,8 @@ try {
   const nativeStart = await app.evaluate(
     () => globalThis.nativeMotionCalls.bounds,
   );
-  const sweepPoint = await app.evaluate(
-    ({ BrowserWindow, screen }, p) => {
-      const b = BrowserWindow.getAllWindows()[0].getBounds();
-      return screen.dipToScreenPoint({
-        x: Math.round(b.x + p.x),
-        y: Math.round(b.y + p.y),
-      });
-    },
-    { x: box.x + box.width / 2, y: box.y + box.height / 2 },
-  );
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-File",
-      join(projectRoot, "scripts/native-input-qa.ps1"),
-      "-Action",
-      "Sweep",
-      "-X",
-      String(sweepPoint.x),
-      "-Y",
-      String(sweepPoint.y),
-      "-DeltaX",
-      "-135",
-      "-DeltaY",
-      "120",
-    ],
-    { windowsHide: true },
-  );
+  const sweepPoint = await fixturePoint(app, box.x + box.width / 2, box.y + box.height / 2);
+  runNativeInput("Sweep", { ...sweepPoint, DeltaX: -135, DeltaY: 120 });
   if (
     (await app.evaluate(() => globalThis.nativeMotionCalls.bounds)) !==
     nativeStart
@@ -788,7 +855,7 @@ try {
   )
     throw new Error("Size drifts while holding after movement");
   const movedGrip = await handle.boundingBox();
-  await moveSystemPointer(app, movedGrip.x + 10, movedGrip.y + 15, 4);
+  await moveSystemPointer(app, movedGrip.x + 10, movedGrip.y + 15, "Up");
   await page.waitForTimeout(120);
   const afterDrag = await app.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows()[0].getBounds(),
@@ -831,19 +898,16 @@ try {
       b.width
     );
   });
-  await moveSystemPointer(app, grip.x + 10, grip.y + 15, 2);
+  await moveSystemPointer(app, grip.x + 10, grip.y + 15, "Down");
   await moveSystemPointer(app, grip.x + 10 + distance + 5, grip.y + 15);
   if (await page.locator(".dock-ball-shell").count())
     throw new Error("Docked before release");
   const releaseGrip = await handle.boundingBox();
-  await moveSystemPointer(app, releaseGrip.x + 10, releaseGrip.y + 15, 4);
+  await moveSystemPointer(app, releaseGrip.x + 10, releaseGrip.y + 15, "Up");
   await page.locator(".dock-ball-shell").waitFor();
   checks.push("edge snap commits only after pointer release");
   await settled(page);
-  await moveSystemPointer(app, 10, 22);
-  await page.locator(".dock-ball-shell.preview").waitFor();
-  await settled(page);
-  await moveSystemPointer(app, 20, 22, 2);
+  await pressDockedBall(app, page, "Down");
   await moveSystemPointer(app, -70, 22);
   await page.locator(".dock-ball-shell.dragging").waitFor();
   if (await page.locator(".floater").count())
@@ -854,21 +918,18 @@ try {
       a = screen.getDisplayNearestPoint(p).workArea;
     return screen.dipToScreenPoint({ x: a.x + a.width - 20, y: p.y });
   });
-  await moveSystemPointer(app, edge.x, edge.y, 0, true);
-  await moveSystemPointer(app, edge.x, edge.y, 4, true);
+  setSystemPointer({ X: edge.x, Y: edge.y }, "Up");
   await page.locator(".dock-ball-shell:not(.dragging)").waitFor();
   checks.push(
     "ball remains transitional outside zone while held and reattaches after returning inside zone",
   );
-  await moveSystemPointer(app, 10, 22);
-  await page.locator(".dock-ball-shell.preview").waitFor();
-  await moveSystemPointer(app, 20, 22, 2);
+  await pressDockedBall(app, page, "Down");
   await page.waitForTimeout(1100);
   await moveSystemPointer(app, -100, 80);
   await page.waitForTimeout(700);
   if (await page.locator(".floater").count())
     throw new Error("Ball drag ended before native mouse release");
-  await moveSystemPointer(app, 20, 22, 4);
+  await moveSystemPointer(app, 20, 22, "Up");
   await page.locator(".floater").waitFor({ timeout: 3000 });
   const dragTrace = await app.evaluate(() => globalThis.dragTrace);
   writeFileSync(
@@ -897,18 +958,18 @@ try {
     app,
     dockButton.x + dockButton.width / 2,
     dockButton.y + dockButton.height / 2,
-    2,
+    "Down",
   );
   await moveSystemPointer(
     app,
     dockButton.x + dockButton.width / 2,
     dockButton.y + dockButton.height / 2,
-    4,
+    "Up",
   );
   await page.locator(".dock-ball-shell").waitFor();
   await settled(page);
 
-  await page.getByLabel("打开协作便签").click({ position: { x: 12, y: 22 } });
+  await pressDockedBall(app, page, "Click");
   await page.getByLabel("收起为悬浮条").click();
   await page.getByLabel("回到便签视图").click();
   await page.getByRole("heading", { name: "AgentsBridge" }).waitFor();
@@ -939,7 +1000,7 @@ try {
   )
     throw new Error("Stopped ball has a looping animation");
   const persisted = JSON.parse(
-    readFileSync(join(env.AGENTSBRIDGE_HOME, "window.json"), "utf8"),
+    readFileSync(join(home, "window.json"), "utf8"),
   );
   if (!persisted.floating || !persisted.docked)
     throw new Error(
@@ -952,48 +1013,24 @@ try {
   const content = await page.locator("body").innerText();
   if (content.includes("暂停")) throw new Error("Forbidden pause UI");
   checks.push("no pause UI");
-  if (errors.length) throw new Error(errors.join("\n"));
-} catch (error) {
-  const diagnostics = await app.evaluate(({ BrowserWindow, screen }) => ({
-    bounds: BrowserWindow.getAllWindows()[0]?.getBounds(),
-    pointer: screen.getCursorScreenPoint(),
-    drag: globalThis.dragTrace?.slice(-16),
-  }));
-  console.error(JSON.stringify(diagnostics));
-  throw error;
-} finally {
-  await app.close();
 }
-const restoredSession = await electron.launch({
-  executablePath,
-  args: launchArgs.filter((arg) => arg !== "--qa"),
-  env,
-});
-try {
-  const page = await restoredSession.firstWindow();
+
+async function verifyDockRestore(_app, page) {
   await page.locator(".dock-ball-shell.idle").waitFor();
   checks.push("docked ball restores directly after application restart");
-} finally {
-  await restoredSession.close();
 }
-const env2 = {
-  ...env,
-  AGENTSBRIDGE_HOME: mkdtempSync(join(tmpdir(), "ab-ui-handoff-")),
-};
-const second = await electron.launch({
-  executablePath,
-  args: launchArgs,
-  env: env2,
-});
-try {
-  const page = await second.firstWindow();
+
+async function verifyPresentation(second, page) {
   await page.getByRole("heading", { name: "AgentsBridge" }).waitFor();
-  await page.evaluate(() => window.bridge.request("replayNext", { count: 99 }));
+  await page.evaluate((method) => window.bridge.request(method, { count: 99 }), desktopRequests.replayNext);
   await page.getByRole("button", { name: "发起下一轮合作" }).waitFor();
   await page.getByRole("button", { name: "查看交接" }).click();
   await page.getByText("合作交接", { exact: true }).waitFor();
-  await page.screenshot({ path: join(output, "06-handoff.png") });
   const handoffBody = page.locator(".detail-body.detail-handoff");
+  const expectedHandoff = readFileSync(join(fixtureRoot, "handoff.json"), "utf8");
+  await page.waitForFunction((text) =>
+    document.querySelector(".detail-handoff pre")?.textContent === text, expectedHandoff);
+  await page.screenshot({ path: join(output, "06-handoff.png") });
   const scrollable = await handoffBody.evaluate(
     (element) => element.scrollHeight > element.clientHeight,
   );
@@ -1128,8 +1165,8 @@ try {
   const historyTitle =
     "AgentsBridge 2.0 · 工程验收 · 这是用于检查历史记录选择栏中文长标题与状态文字溢出的协作记录";
   await second.evaluate(
-    ({ BrowserWindow }, title) =>
-      BrowserWindow.getAllWindows()[0].webContents.send("bridge:update", {
+    ({ BrowserWindow }, { title, channel }) =>
+      BrowserWindow.getAllWindows()[0].webContents.send(channel, {
         type: "events",
         events: [
           {
@@ -1142,7 +1179,7 @@ try {
           },
         ],
       }),
-    historyTitle,
+    { title: historyTitle, channel: desktopIpcChannels.update },
   );
   const picker = page.getByLabel("选择合作");
   await picker.waitFor();
@@ -1186,24 +1223,59 @@ try {
   checks.push(
     "reduced-motion preference disables entrance effects and preserves final mode",
   );
-  writeFileSync(
-    join(output, "report.json"),
-    JSON.stringify(
-      {
-        ok: true,
-        checks,
-        window: result,
-        idle,
-        contrast,
-        animationMetrics,
-        dragMetrics,
-        at: new Date().toISOString(),
-      },
-      null,
-      2,
-    ),
-  );
-  console.log(JSON.stringify({ ok: true, checks }));
-} finally {
-  await second.close();
+  return { window: result, idle };
 }
+
+const replay = targetReplayEvents();
+const replayPath = replayFixture(replay, "ui-replay.jsonl");
+const phases = [];
+if (!presentationOnly) {
+  const replayPhase = "replay and native input";
+  let env;
+  phases.push({
+    phase: replayPhase,
+    run: (phase) => verifySession(phase, async () => {
+      const augmented = addFourthParticipant(replay, await loadDesktopQaFixtureEvent(desktop));
+      const fixture = replayFixture(augmented, "ui-replay-four-agents.jsonl");
+      env = isolatedEnvironment("ab-ui-");
+      return {
+        executablePath,
+        args: [...appArgs, "--replay", fixture, "--qa"],
+        env,
+        timeout: 30000,
+      };
+    }, verifyReplay),
+  }, {
+    phase: "restore docked session",
+    requires: replayPhase,
+    run: (phase) => verifySession(phase, () => ({
+      executablePath,
+      args: [...appArgs, "--replay", replayPath],
+      env,
+    }), verifyDockRestore),
+  });
+}
+phases.push({
+  phase: "handoff and presentation",
+  run: (phase) => verifySession(phase, () => ({
+    executablePath,
+    args: [...appArgs, "--replay", replayPath, "--qa"],
+    env: isolatedEnvironment("ab-ui-handoff-"),
+  }), verifyPresentation),
+});
+const { phases: results, failure, cleanupErrors } = await runDesktopQaPhases(phases);
+completeDesktopQaReport(reportPath, {
+  ...desktop.report,
+  scope,
+  checks,
+  sessions,
+  phases: results.map(({ result, ...outcome }) => outcome),
+  ...results.at(-1)?.result,
+  contrast,
+  animationMetrics,
+  dragMetrics,
+  nativeInput,
+  ...(failure && { phase: failure.phase, diagnostics: failure.diagnostics }),
+  at: new Date().toISOString(),
+}, { failure, cleanupErrors, ...(failure && { cleanupField: "cleanup" }) });
+console.log(JSON.stringify({ ok: true, scope, checks }));

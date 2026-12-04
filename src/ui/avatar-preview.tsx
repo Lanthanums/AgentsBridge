@@ -11,9 +11,12 @@ const sizes = ["large", "medium", "micro"] as const;
 const labels = ["节点 · 48 px", "头像 · 32 px", "悬浮球 · 24 px"];
 const initial = new URLSearchParams(location.search);
 const previewStates = Object.keys(avatarStates).filter((s) => s !== "external");
-const agents = avatarAgents.filter(
-  (agent) => !initial.has("agent") || initial.get("agent") === agent,
-);
+const selectedAgents = initial
+  .getAll("agent")
+  .filter((agent) => avatarAgents.includes(agent));
+const agents = selectedAgents.length
+  ? avatarAgents.filter((agent) => selectedAgents.includes(agent))
+  : avatarAgents;
 
 function Preview() {
   const requested = initial.get("state");

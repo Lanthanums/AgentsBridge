@@ -359,9 +359,103 @@ function CursorArt({ state }: { state: string }) {
   );
 }
 
+function GoogleArt({ antigravity }: { antigravity?: boolean }) {
+  const ink = React.useId();
+  const body = antigravity
+    ? "M13 43C20 32 25 18 32 18s12 14 19 25"
+    : "M32 10C34.5 23.5 40.5 29.5 54 32C40.5 34.5 34.5 40.5 32 54C29.5 40.5 23.5 34.5 10 32C23.5 29.5 29.5 23.5 32 10Z";
+  const colors = antigravity
+    ? ["#ffb960", "#ff826b", "#a890ff", "#78c7ff"]
+    : ["#8ce2ff", "#75a9ff", "#a69aff", "#f1a5ec"];
+  const paint = `url(#${ink})`;
+  return (
+    <>
+      <defs>
+        <linearGradient id={ink} x1="0%" y1="100%" x2="100%" y2="0%">
+          {colors.map((color, i) => (
+            <stop
+              key={color}
+              offset={i / (colors.length - 1)}
+              stopColor={color}
+            />
+          ))}
+        </linearGradient>
+      </defs>
+      <rect
+        x="1"
+        y="1"
+        width="62"
+        height="62"
+        rx="15"
+        fill={antigravity ? "#231933" : "#172341"}
+      />
+      <g className="avatar-agent-hop">
+        <g className="avatar-google-body" data-part="body">
+          <path
+            d={body}
+            fill={antigravity ? "none" : paint}
+            stroke={antigravity ? paint : "none"}
+            strokeWidth="8"
+            strokeLinecap="round"
+          />
+          {antigravity ? (
+            <g className="avatar-google-orbit">
+              <path
+                d="M17 47Q32 54 47 47"
+                fill="none"
+                stroke="#d4c3ff"
+                strokeOpacity=".55"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+              <circle
+                className="avatar-google-light"
+                cx="32"
+                cy="48"
+                r="3.2"
+                fill="#f7eaff"
+              />
+            </g>
+          ) : (
+            <path
+              className="avatar-google-light"
+              d="M32 24q1.5 6.5 8 8-6.5 1.5-8 8-1.5-6.5-8-8 6.5-1.5 8-8Z"
+              fill="#f0f5ff"
+            />
+          )}
+        </g>
+      </g>
+      <circle
+        cx="32"
+        cy="32"
+        r="23"
+        className="avatar-secondary avatar-ripple"
+        fill="none"
+        stroke={paint}
+        strokeWidth="2"
+      />
+      <path
+        d="M14 18v-4h4m28 0h4v4m0 28v4h-4m-28 0h-4v-4"
+        className="avatar-secondary avatar-celebrate"
+        fill="none"
+        stroke={paint}
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+      <g className="avatar-prop" data-part="prop" color="#fff1dc">
+        <g transform="translate(43 36) rotate(-16)">
+          <Wrench />
+        </g>
+      </g>
+    </>
+  );
+}
+
 export const avatarArt = {
   kimi: KimiArt,
   dsh: DshArt,
   codex: CodexArt,
   cursor: CursorArt,
+  antigravity: () => <GoogleArt antigravity />,
+  gemini: GoogleArt,
 };

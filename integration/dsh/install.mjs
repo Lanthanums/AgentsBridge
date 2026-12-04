@@ -11,15 +11,15 @@
 // Other YAML entries, comments and formatting are preserved by editing the
 // parsed YAML document in place instead of re-stringifying a plain object.
 
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  atomicWrite,
   backupRoot,
   bridgeScript,
+  configSnapshot,
   meshConfig,
 } from '../shared.mjs';
 
@@ -295,7 +295,8 @@ function collectGrixEntries(doc, YAML) {
 }
 
 function planProfile(patchPath, yaml, desired) {
-  const raw = readFileSync(patchPath, 'utf8');
+  const source = configSnapshot(patchPath);
+  const raw = source.text;
   const bom = raw.charCodeAt(0) === 0xfeff;
   const text = bom ? raw.slice(1) : raw;
   const crlf = text.includes('\r\n');
@@ -326,8 +327,13 @@ function planProfile(patchPath, yaml, desired) {
   if (crlf) next = next.replace(/\n/g, '\r\n');
   if (bom) next = `\ufeff${next}`;
 
-  const changed = next !== raw;
-  return { patchPath, next, changed, stats, meshEntries: meshEntries.length };
+  return {
+    changed: next !== raw,
+    stats,
+    publish() {
+      return source.publish(next, ACTOR);
+    },
+  };
 }
 
 function describeAction(plan) {
@@ -415,7 +421,7 @@ async function main() {
         process.stdout.write(`  ${name.padEnd(10)} would ${describeAction(plan)}  ${patchPath}\n`);
         continue;
       }
-      const result = atomicWrite(patchPath, plan.next, ACTOR);
+      const result = await plan.publish();
       // Re-read from disk: the verification must not trust the in-memory plan.
       const verified = planProfile(result.path, yaml, desired);
       if (verified.changed) {

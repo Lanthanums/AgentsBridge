@@ -8,81 +8,83 @@ import {
   shell,
 } from "electron";
 import net from "node:net";
-import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { createNativeDragMonitor } from "./native-drag-monitor.mjs";
+import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
-import { call, ensureBridge, subscribe } from "../bridge/client.mjs";
-import { dataHome, uiPipe } from "../bridge/paths.mjs";
-import { projectRoot } from "../bridge/discover.mjs";
+import { ensureBridge } from "#bridge/client.mjs";
+import { loadRuntime } from "#bridge/runtime-descriptor.mjs";
+import { dataHome, uiPipe } from "#bridge/paths.mjs";
+import { projectRoot } from "#bridge/discover.mjs";
+import { createDesktopSession } from "./collaboration-session.mjs";
+import { desktopIpcChannels, registerDesktopIpc } from "./ipc-contract.mjs";
+import { createWindowPresentation } from "./window-presentation.mjs";
+import { createWindowGeometry, windowBoundsMatch } from "./window-geometry.mjs";
+import { openWindowProfile } from "./window-profile.mjs";
 import {
   clampBounds,
   dockBounds,
-  rightEdgeGap,
+  dockMetrics,
+  dragThreshold,
+  floaterSize,
+  noteSize,
+  noteWindowLimits,
+  resolveDockDisplay,
   shouldDock,
   inDockZone,
-  roundedWindowShape,
 } from "./window.mjs";
 const replay = process.argv.includes("--replay");
 const qa = process.argv.includes("--qa");
 const selectedArg = process.argv.indexOf("--collaboration");
 const launchedCollaboration =
   selectedArg >= 0 ? process.argv[selectedArg + 1] : null;
-let selected = launchedCollaboration;
-let pageCache = {},
-  pageTicket = 0,
-  historyStack = [],
-  indexOffset = 0,
-  indexTimer;
-let followNewCollaborations = !launchedCollaboration;
-const stateFile = join(dataHome, "window.json");
-mkdirSync(dataHome, { recursive: true });
+const replayValue = replay ? process.argv[process.argv.indexOf("--replay") + 1] : null;
+const replayPath = replay
+  ? replayValue && !replayValue.startsWith("--")
+    ? replayValue
+    : join(projectRoot, "fixtures/ui-replay.jsonl")
+  : null;
+const profile = openWindowProfile(dataHome);
+const presentation = createWindowPresentation();
 let win,
+  windowGeometry,
   server,
-  aborted = false,
-  abortController,
-  events = [],
   icons = {},
-  saved = {},
-  floating = false,
-  docked = false,
-  dockPreview = false,
-  dockHint = false,
-  dockTransitioning = false,
+  geometryTransition,
+  presentationRevision = 0,
+  geometryRecovery,
+  protectStartupPreference = false,
   dockHoverTimer,
   dockLeaveAt = 0,
-  normalBounds,
-  connected = false,
-  cursor = 0,
-  batch = [],
-  batchSelection,
-  batchTimer,
   dragSession,
   dragTimer,
   topTimer,
-  appliedShapeKey = "rect",
   saveTimer,
-  inputMonitor,
-  monitorState = "off",
-  pendingDragCancel,
   lastDragResult;
-try {
-  saved = JSON.parse(readFileSync(stateFile, "utf8"));
-} catch {}
-if (saved.layoutVersion !== 4)
-  saved = {
-    ...saved,
-    floater: saved.floater
-      ? { ...saved.floater, width: 320, height: 64 }
-      : null,
-    layoutVersion: 4,
-  };
-try {
-  const runtime = JSON.parse(
-    readFileSync(join(projectRoot, "dist/runtime.json"), "utf8"),
-  );
-  process.env.AGENTSBRIDGE_NODE = runtime.node;
-} catch {}
+const nativeDrag = createNativeDragMonitor({
+  root: projectRoot,
+  onHeld() {
+    if (dragSession) dragSession.native = true;
+    traceDrag({ type: "native-held" });
+  },
+  onMoved() {
+    if (dragSession && !dragSession.moved) {
+      dragSession.moved = true;
+      publishWindowState("drag");
+    }
+  },
+  onStats(sample) {
+    traceDrag({ type: "native-stats", sample });
+  },
+  onEnd(reason) {
+    void endDrag(reason);
+  },
+  onStartupFailure(error) {
+    traceDrag({ type: "native-monitor-unavailable", error: error.message });
+    console.warn("Native drag release monitor unavailable:", error.message);
+  },
+});
+const runtime = loadRuntime(projectRoot);
+if (runtime.node) process.env.AGENTSBRIDGE_NODE = runtime.node;
 for (const k of ["codex", "dsh", "kimi", "cursor"]) {
   const p = join(projectRoot, "assets/icons", k + ".png");
   if (existsSync(p))
@@ -97,145 +99,67 @@ app.setPath("userData", join(dataHome, "gui"));
 if (!app.requestSingleInstanceLock()) app.quit();
 app.on("second-instance", () => {});
 function push(payload) {
-  if (win && !win.isDestroyed()) win.webContents.send("bridge:update", payload);
+  if (windowIsOpen()) win.webContents.send(desktopIpcChannels.update, payload);
 }
-function snapshot() {
+function windowSnapshot() {
   return {
-    type: "bootstrap",
-    ...pageCache,
-    events: replay ? events : pageCache.history?.events || [],
-    icons,
-    connected,
-    replay,
-    selected,
-    floating,
-    docked,
-    dockPreview,
-    dockHint,
-    transitioning: dockTransitioning,
+    ...presentation.snapshot(),
+    transitioning: Boolean(geometryTransition),
     dragging: Boolean(dragSession?.moved),
+    presentationRevision,
   };
 }
-function pushDock() {
-  push({ type: "dock", docked, dockPreview, dockHint });
+function publishWindowState(type, snapshot = windowSnapshot()) {
+  push({ type, ...snapshot });
 }
-async function loadPage(id = selected, before) {
-  const ticket = ++pageTicket;
-  selected = id;
-  const result = await call("history", {
-    collab_id: id || undefined,
-    before,
-    index_offset: indexOffset,
-  });
-  if (ticket !== pageTicket || aborted) return;
-  selected = result.collaboration?.id || null;
-  if (selected === launchedCollaboration) followNewCollaborations = true;
-  pageCache = {
-    ...result,
-    history: { ...result.history, can_newer: historyStack.length > 0 },
-    index_offset: indexOffset,
-  };
-  cursor = Math.max(cursor, result.cursor);
-  batch = batch.filter(
-    (e) => e.seq > result.cursor && e.collab_id === selected,
-  );
-  events = [];
-  push(snapshot());
-  return snapshot();
+function decorate(update) {
+  if (update?.type !== "bootstrap") return update;
+  return { ...update, icons, ...windowSnapshot() };
 }
-async function refreshIndex() {
-  const index = await call("collaborations", {
-    offset: indexOffset,
-    limit: 25,
-  });
-  pageCache = {
-    ...pageCache,
-    collaborations: index,
-    index_offset: indexOffset,
-  };
-  push({ type: "history-index", index, index_offset: indexOffset });
-  return index;
+let desktopBridge;
+const currentBridge = async () => (desktopBridge ??= await ensureBridge());
+const session = createDesktopSession({
+  launchedCollaboration,
+  replayPath,
+  qa,
+  transport: {
+    async ensureBridge() {
+      desktopBridge = await ensureBridge();
+    },
+    async call(...args) {
+      return (await currentBridge()).call(...args);
+    },
+    async subscribe(...args) {
+      return (await currentBridge()).subscribe(...args);
+    },
+  },
+  publish: (update) => push(decorate(update)),
+});
+function windowIsOpen() {
+  return !session.closed && win && !win.isDestroyed();
 }
-function accept(e) {
-  if (e.seq <= cursor) return;
-  cursor = e.seq;
-  if (
-    !replay &&
-    e.type === "collaboration.started" &&
-    followNewCollaborations
-  ) {
-    historyStack = [];
-    void loadPage(e.collab_id).catch((error) =>
-      push({ type: "connection", connected: false, error: error.message }),
-    );
-  }
-  if (
-    !replay &&
-    [
-      "collaboration.started",
-      "collaboration.state",
-      "collaboration.stopped",
-      "review.requested",
-    ].includes(e.type)
-  ) {
-    clearTimeout(indexTimer);
-    indexTimer = setTimeout(() => void refreshIndex().catch(() => {}), 150);
-  }
-  if (!replay && e.collab_id !== selected) return;
-  events.push(e);
-  if (!replay && events.length > 256) events.splice(0, events.length - 256);
-  batch.push(e);
-  if (!batchTimer)
-    batchTimer = setTimeout(() => {
-      batchTimer = null;
-      push({ type: "events", events: batch, selected, collab_id: selected });
-      batch = [];
-    }, 70);
+function windowAcceptsGeometryInput() {
+  return windowGeometry?.available && win.isVisible();
 }
-async function connect() {
-  while (!aborted) {
-    try {
-      await ensureBridge();
-      // Read one current collaboration and one disk page; never replay the global log into Electron.
-      await loadPage(selected, pageCache.history?.before || undefined);
-      if (aborted) return;
-      connected = true;
-      push({ type: "connection", connected });
-      abortController = new AbortController();
-      await subscribe(cursor, accept, { signal: abortController.signal });
-    } catch (error) {
-      if (aborted) return;
-      connected = false;
-      push({ type: "connection", connected, error: error.message });
-      await new Promise((r) => setTimeout(r, 2000));
-    }
+function saveProfile(bounds, snapshot) {
+  if (!windowIsOpen() || protectStartupPreference) return;
+  try {
+    bounds ??= win.isMinimized() ? win.getNormalBounds() : win.getBounds();
+    profile.commit(bounds, snapshot ?? presentation.snapshot());
+  } catch (error) {
+    console.warn("WINDOW_PROFILE_SAVE_FAILED", error.message);
   }
 }
-
 function save() {
-  if (!win || win.isDestroyed() || dockTransitioning || dragSession) return;
-  const bounds = win.getBounds();
-  const state = {
-    ...saved,
-    ...(floating
-      ? docked
-        ? { dockY: bounds.y }
-        : { floater: bounds }
-      : { normal: bounds }),
-    floating,
-    docked,
-  };
-  writeFileSync(stateFile, JSON.stringify(state, null, 2));
-  saved = state;
+  if (geometryRecovery || geometryTransition || dragSession) return;
+  saveProfile();
 }
 // Window geometry is committed once per interaction. Hover never changes mode.
 function keepOnTop() {
   if (
-    !win ||
-    win.isDestroyed() ||
-    win.isMinimized() ||
+    !windowGeometry?.available ||
     dragSession ||
-    dockTransitioning
+    geometryTransition
   )
     return;
   win.setAlwaysOnTop(true, "screen-saver");
@@ -246,223 +170,191 @@ function stopDockHoverWatcher() {
   dockHoverTimer = null;
   dockLeaveAt = 0;
 }
-function currentDockArea() {
-  return screen.getDisplayMatching(win.getBounds()).workArea;
+function lastWindowBounds() {
+  return geometryRecovery?.bounds ?? win.getBounds();
+}
+function displayForWindow(bounds = lastWindowBounds()) {
+  return presentation.docked
+    ? resolveDockDisplay(screen, bounds, presentation.dockDisplayId)
+    : screen.getDisplayMatching(bounds);
 }
 function scheduleSave() {
+  if (!windowIsOpen()) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, 160);
 }
-function clipCompactWindow() {
-  if (process.platform !== "win32" || dragSession) return;
-  const b = win.getBounds();
-  const key = floating
-    ? `${b.width}:${b.height}:${docked ? 23 : 16}:${screen.getDisplayMatching(b).scaleFactor}`
-    : "rect";
-  if (key === appliedShapeKey) return;
-  win.setShape(
-    floating ? roundedWindowShape(b.width, b.height, docked ? 23 : 16) : [],
-  );
-  appliedShapeKey = key;
+function captureGeometry(bounds = win.getBounds()) {
+  const display = presentation.docked ? displayForWindow(bounds) : null;
+  return {
+    mode: presentation.mode,
+    displayId: display?.id,
+    bounds: display ? dockBounds(bounds, display.workArea, presentation.dockPreview) : bounds,
+    limits: {
+      minimum: win.getMinimumSize(),
+      maximum: win.getMaximumSize(),
+      resizable: win.isResizable(),
+    },
+  };
 }
-async function commitGeometry(target) {
-  dockTransitioning = true;
-  push({ type: "transition", transitioning: true });
-  win.setResizable(false);
-  win.setMinimumSize(40, 40);
-  win.setMaximumSize(4000, 3000);
-  // Commit the native geometry once. Opacity/transform animation runs in Chromium's compositor.
-  if (!floating) clipCompactWindow();
-  win.setBounds(target);
-  win.setMinimumSize(floating ? 40 : 420, floating ? 40 : 480);
-  win.setMaximumSize(floating ? 520 : 4000, floating ? 100 : 3000);
-  win.setResizable(!floating);
-  clipCompactWindow();
-  dockTransitioning = false;
-  push({ type: "transition", transitioning: false });
+async function commitGeometry(target, mode, { preview = false, display, limits } = {}) {
+  if (geometryTransition || dragSession || !windowGeometry?.available) return false;
+  const revision = windowGeometry.revision;
+  const recovery = geometryRecovery;
+  const previous = recovery ?? captureGeometry();
+  geometryTransition = Promise.resolve().then(async () => {
+    try {
+      if (!windowGeometry.available || revision !== windowGeometry.revision) return false;
+      publishWindowState("transition");
+      geometryRecovery = previous;
+      const result = await windowGeometry.apply(target, {
+        mode, displayId: display?.id, limits, rollback: recovery ? undefined : previous,
+        onConfirmed(bounds) {
+          geometryRecovery = null;
+          presentation.setMode(mode, display?.id);
+          presentation.setDockPreview(preview);
+          if (mode !== previous.mode) {
+            presentation.setDockHint(false);
+            protectStartupPreference = false;
+          }
+          const snapshot = windowSnapshot();
+          saveProfile(bounds, snapshot);
+          publishWindowState("window", snapshot);
+        },
+        onRestored() {
+          geometryRecovery = null;
+          if (previous.displayId != null) presentation.setMode(previous.mode, previous.displayId);
+        },
+      });
+      if (!windowIsOpen()) return false;
+      if (result.confirmed) return true;
+      console.warn("WINDOW_GEOMETRY_UNCONFIRMED", {
+        target, mode, restored: Boolean(result.restored), error: result.error, rollbackError: result.rollbackError,
+      });
+      return false;
+    } finally {
+      geometryTransition = null;
+      presentationRevision++;
+      publishWindowState("transition");
+    }
+  });
+  return geometryTransition;
+}
+async function placeDock(display, preview = false) {
+  return commitGeometry(dockBounds(lastWindowBounds(), display.workArea, preview), "docked", {
+    display,
+    preview,
+  });
+}
+async function dockToEdge(display = displayForWindow()) {
+  if (geometryTransition || !presentation.floating || presentation.docked) return;
   save();
-}
-async function placeDock(preview = false) {
-  await commitGeometry(dockBounds(win.getBounds(), currentDockArea(), preview));
-}
-async function dockToEdge() {
-  if (dockTransitioning || !floating || docked) return;
-  save();
-  docked = true;
-  dockHint = dockPreview = false;
-  pushDock();
-  await placeDock();
+  if (!await placeDock(display)) return;
   startDockHoverWatcher();
   keepOnTop();
-  save();
 }
 function startDockHoverWatcher() {
-  if (dockHoverTimer) return;
+  if (dockHoverTimer || !windowAcceptsGeometryInput() || !presentation.docked) return;
   dockHoverTimer = setInterval(() => {
-    if (!win || win.isDestroyed() || !docked) return stopDockHoverWatcher();
-    if (dragSession || dockTransitioning) return;
+    if (!windowAcceptsGeometryInput() || !presentation.docked)
+      return stopDockHoverWatcher();
+    if (dragSession || geometryTransition || geometryRecovery) return;
     const p = screen.getCursorScreenPoint(),
       b = win.getBounds();
     const inside =
       p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height;
     if (inside) {
       dockLeaveAt = 0;
-      if (!dockPreview) void setDockPreview(true);
-    } else if (dockPreview) {
+      if (!presentation.dockPreview) void setDockPreview(true);
+    } else if (presentation.dockPreview) {
       if (!dockLeaveAt) dockLeaveAt = Date.now();
       if (Date.now() - dockLeaveAt >= 320) void setDockPreview(false);
     }
   }, 80);
 }
 async function setDockPreview(value) {
-  if (dockTransitioning || !docked || dragSession || dockPreview === value)
+  if (!windowAcceptsGeometryInput() || geometryTransition || geometryRecovery || dragSession ||
+      !presentation.docked || presentation.dockPreview === value)
     return;
-  dockPreview = value;
   dockLeaveAt = 0;
-  pushDock();
-  await placeDock(value);
+  await placeDock(displayForWindow(), value);
   startDockHoverWatcher();
 }
-function undockFloater() {
-  if (!docked) return;
-  setFloater(true);
-}
 async function setFloater(value) {
-  if (dockTransitioning || dragSession) return;
+  if (geometryTransition || dragSession) return;
+  const { floating, docked } = presentation;
   if (value === floating && !docked) return;
   stopDockHoverWatcher();
   save();
-  if (!floating) normalBounds = win.getBounds();
-  const anchor = win.getBounds();
-  const wasFloating = floating;
-  docked = dockPreview = dockHint = false;
-  floating = value;
+  const anchor = lastWindowBounds();
   const desired = value
-    ? { ...saved.floater, width: 320, height: 64, y: anchor.y }
-    : normalBounds || saved.normal || { width: 520, height: 500 };
+    ? { ...profile.state.floater, ...floaterSize, y: anchor.y }
+    : { ...(profile.state.normal || noteSize) };
   // Keep the right edge and vertical anchor when opening from the ball.
-  if (wasFloating && !value) {
+  if (floating && !value) {
     desired.x = anchor.x + anchor.width - desired.width;
     desired.y = anchor.y;
   }
-  push({ type: "window", floating, docked, dockPreview, dockHint });
   await commitGeometry(
     clampBounds(
       desired,
       screen.getAllDisplays().map((d) => d.workArea),
-      currentDockArea(),
+      displayForWindow(anchor).workArea,
       value,
     ),
+    value ? "floater" : "note",
   );
+  if (presentation.docked) startDockHoverWatcher();
   keepOnTop();
-  save();
 }
-function legal() {
-  if (!win || win.isDestroyed()) return;
-  if (docked) placeDock(dockPreview);
-  else
-    win.setBounds(
-      clampBounds(
-        floating
-          ? { ...win.getBounds(), width: 320, height: 64 }
-          : win.getBounds(),
+async function legal() {
+  while (windowGeometry?.available && geometryTransition) await geometryTransition;
+  if (!windowGeometry?.available || dragSession) return;
+  const { floating, docked, dockPreview, mode } = presentation;
+  const bounds = lastWindowBounds();
+  const display = docked ? displayForWindow(bounds) : null;
+  const target = docked
+    ? dockBounds(bounds, display.workArea, dockPreview)
+    : clampBounds(
+        floating ? { ...bounds, ...floaterSize } : bounds,
         screen.getAllDisplays().map((d) => d.workArea),
         screen.getPrimaryDisplay().workArea,
         floating,
-      ),
-    );
-  clipCompactWindow();
+      );
+  if (geometryRecovery || !windowBoundsMatch(bounds, target)) {
+    await commitGeometry(target, mode, { preview: dockPreview, display, limits: geometryRecovery?.limits });
+  } else {
+    const revision = windowGeometry.revision;
+    const previous = captureGeometry(bounds);
+    const result = windowGeometry.refreshShape(mode, display?.id);
+    if (!windowGeometry.available || windowGeometry.revision !== revision) return;
+    if (!result.confirmed && !result.restored) geometryRecovery = previous;
+    if (result.confirmed && display) presentation.setMode(mode, display.id);
+    if (result.error) console.warn("WINDOW_SHAPE_UNCONFIRMED", result);
+  }
   keepOnTop();
   save();
 }
 function handleMove() {
-  if (!dockTransitioning && !dragSession) scheduleSave();
-}
-function stopInputMonitor() {
-  const process = inputMonitor;
-  inputMonitor = null;
-  monitorState = "off";
-  pendingDragCancel = null;
-  process?.kill();
-}
-function watchNativeRelease() {
-  if (process.platform !== "win32") return;
-  try {
-    const manifest = JSON.parse(
-      readFileSync(join(projectRoot, "dist/native/window-input.json"), "utf8"),
-    );
-    const point = screen.dipToScreenPoint(dragSession.point);
-    const threshold = Math.round(
-      6 * screen.getDisplayNearestPoint(dragSession.point).scaleFactor,
-    );
-    const monitor = spawn(
-      join(projectRoot, "dist/native", manifest.file),
-      [
-        win.getNativeWindowHandle().readBigUInt64LE().toString(),
-        String(point.x),
-        String(point.y),
-        String(threshold),
-      ],
-      { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
-    );
-    inputMonitor = monitor;
-    monitorState = "pending";
-    let buffer = "";
-    monitor.stdout.on("data", (chunk) => {
-      if (inputMonitor !== monitor) return;
-      buffer += chunk.toString();
-      while (buffer.includes("\n")) {
-        const newline = buffer.indexOf("\n"),
-          state = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (state === "held") {
-          monitorState = "held";
-          if (dragSession) dragSession.native = true;
-          traceDrag({ type: "native-held" });
-        } else if (state === "moved") {
-          if (dragSession) {
-            dragSession.moved = true;
-            push({ type: "drag", dragging: true });
-          }
-        } else if (state.startsWith("stats ")) {
-          traceDrag({ type: "native-stats", sample: state });
-        } else if (state === "released") {
-          stopInputMonitor();
-          void endDrag("native-release");
-        } else if (state === "not-held") {
-          const cancel = pendingDragCancel;
-          stopInputMonitor();
-          if (cancel) void endDrag(cancel);
-        }
-      }
-    });
-    const unavailable = () => {
-      if (inputMonitor !== monitor) return;
-      const cancel = pendingDragCancel;
-      stopInputMonitor();
-      if (cancel) void endDrag(cancel);
-    };
-    monitor.on("error", unavailable);
-    monitor.on("exit", unavailable);
-  } catch (error) {
-    traceDrag({ type: "native-monitor-unavailable", error: error.message });
-    console.warn("Native drag release monitor unavailable:", error.message);
-    monitorState = "off";
-  }
+  if (!geometryTransition && !dragSession) scheduleSave();
 }
 function traceDrag(data) {
   if (qa) (globalThis.dragTrace ||= []).push({ at: Date.now(), ...data });
 }
 function beginDrag() {
-  if (dockTransitioning || !floating || dragSession) return;
+  const { floating, docked, dockPreview } = presentation;
+  if (!windowAcceptsGeometryInput() || geometryTransition || geometryRecovery || !floating || dragSession) return;
   stopDockHoverWatcher();
   lastDragResult = null;
   dragSession = {
     point: screen.getCursorScreenPoint(),
     bounds: {
       ...win.getBounds(),
-      width: docked ? (dockPreview ? 224 : 45) : 320,
-      height: docked ? 45 : 64,
+      ...(docked
+        ? {
+            width: dockPreview ? dockMetrics.previewWidth : dockMetrics.size,
+            height: dockMetrics.size,
+          }
+        : floaterSize),
     },
     moved: false,
     fromDock: docked,
@@ -477,43 +369,52 @@ function beginDrag() {
     docked,
     dockPreview,
   });
-  watchNativeRelease();
+  nativeDrag.start(() => ({
+    handle: win.getNativeWindowHandle().readBigUInt64LE(),
+    point: screen.dipToScreenPoint(dragSession.point),
+    threshold: Math.round(
+      dragThreshold *
+        screen.getDisplayNearestPoint(dragSession.point).scaleFactor,
+    ),
+  }));
   dragTimer = setInterval(updateDrag, 16);
   return { started: true };
 }
+function dragPlacement(fromDock, point, bounds) {
+  const display = fromDock
+    ? screen.getDisplayNearestPoint(point)
+    : screen.getDisplayMatching(bounds);
+  const dock = fromDock
+    ? inDockZone(point, display.workArea)
+    : shouldDock(bounds, display.workArea, true);
+  return { display, dock };
+}
+
 function updateDrag() {
-  if (!dragSession || !win || win.isDestroyed()) return;
+  if (!dragSession || !windowAcceptsGeometryInput()) return;
   const p = screen.getCursorScreenPoint(),
     d = dragSession;
   // The native worker starts from the original window bounds; do not move it twice during startup.
-  if (monitorState === "pending") return;
-  if (d.native) {
-    const area = screen.getDisplayNearestPoint(p).workArea;
-    const hint = d.fromDock
-      ? inDockZone(p, area)
-      : rightEdgeGap(win.getBounds(), area) <= 12;
-    if (hint !== dockHint) {
-      dockHint = hint;
-      pushDock();
-    }
-    return;
+  if (nativeDrag.pending) return;
+  if (!d.native) {
+    const dx = p.x - d.point.x,
+      dy = p.y - d.point.y;
+    const firstMove = !d.moved;
+    if (firstMove && Math.hypot(dx, dy) < dragThreshold) return;
+    if (dx === d.lastX && dy === d.lastY) return;
+    d.moved = true;
+    d.lastX = dx;
+    d.lastY = dy;
+    // Keep the captured button mounted throughout the gesture, including ball drags.
+    win.setBounds({ ...d.bounds, x: d.bounds.x + dx, y: d.bounds.y + dy });
+    if (dragSession !== d || !windowAcceptsGeometryInput()) return;
+    if (firstMove) publishWindowState("drag");
   }
-  const dx = p.x - d.point.x,
-    dy = p.y - d.point.y;
-  if (!d.moved && Math.hypot(dx, dy) < 6) return;
-  if (dx === d.lastX && dy === d.lastY) return;
-  d.moved = true;
-  d.lastX = dx;
-  d.lastY = dy;
-  // Keep the captured button mounted throughout the gesture, including ball drags.
-  win.setBounds({ ...d.bounds, x: d.bounds.x + dx, y: d.bounds.y + dy });
-  const hint = rightEdgeGap(win.getBounds(), currentDockArea()) <= 12;
-  if (hint !== dockHint) {
-    dockHint = hint;
-    pushDock();
-  }
+  const { dock } = dragPlacement(d.fromDock, p, win.getBounds());
+  if (presentation.setDockHint(dock)) publishWindowState("dock");
 }
 async function endDrag(reason = "pointer-up") {
+  if (!windowAcceptsGeometryInput()) return { moved: false, started: false };
   if (!dragSession) {
     if (
       reason === "pointer-up" &&
@@ -526,77 +427,90 @@ async function endDrag(reason = "pointer-up") {
     }
     return { moved: false, started: false };
   }
-  if (
-    ["pointer-cancel", "lost-capture", "native-blur", "renderer-blur"].includes(
-      reason,
-    ) &&
-    inputMonitor &&
-    monitorState !== "off"
-  ) {
-    pendingDragCancel = reason;
+  if (nativeDrag.deferCancellation(reason))
     return { moved: true, started: true, deferred: true };
-  }
-  stopInputMonitor();
+  const revision = windowGeometry.revision;
+  nativeDrag.stop();
   updateDrag(); // Include the final movement even if released between timer ticks.
+  if (!dragSession) return { moved: false, started: false };
   clearInterval(dragTimer);
   dragTimer = null;
   const moved = Boolean(dragSession?.moved);
+  const result = { moved, started: true };
+  lastDragResult = { ...result, at: Date.now() };
   const fromDock = dragSession.fromDock;
   traceDrag({ type: "end", reason, moved, bounds: win.getBounds() });
   dragSession = null;
-  push({ type: "drag", dragging: false });
-  if (moved && fromDock) {
-    const b = win.getBounds(),
-      point = screen.getCursorScreenPoint(),
-      area = screen.getDisplayNearestPoint(point).workArea;
-    if (inDockZone(point, area)) {
-      await placeDock(false);
-      dockPreview = false;
-    } else {
+  publishWindowState("drag");
+  if (moved) {
+    const b = win.getBounds();
+    const { display, dock } = dragPlacement(fromDock, screen.getCursorScreenPoint(), b);
+    if (dock) {
+      if (fromDock) await placeDock(display);
+      else await dockToEdge(display);
+    } else if (fromDock) {
       // Dragging the ball away reveals a strip while preserving the pointer anchor.
-      docked = dockPreview = false;
-      push({ type: "window", floating, docked, dockPreview, dockHint });
       await commitGeometry(
         clampBounds(
-          { x: b.x, y: b.y, width: 320, height: 64 },
+          { x: b.x, y: b.y, ...floaterSize },
           screen.getAllDisplays().map((d) => d.workArea),
-          area,
+          display.workArea,
           true,
         ),
+        "floater",
       );
+    } else {
+      await legal();
     }
-  } else if (moved) {
-    if (shouldDock(win.getBounds(), currentDockArea(), moved))
-      await dockToEdge();
-    else legal();
-  } else if (docked && dockPreview) {
-    // A cancelled press must not leave the hover watcher stopped.
-    setTimeout(() => {
-      if (docked && !dragSession && !dockTransitioning) {
-        dockPreview = false;
-        void setDockPreview(true);
-      }
-    }, 250);
+  } else {
+    await legal();
   }
-  dockHint = false;
-  pushDock();
-  clipCompactWindow();
-  if (docked) startDockHoverWatcher();
+  if (!windowAcceptsGeometryInput() || revision !== windowGeometry.revision)
+    return { moved: false, started: false };
+  presentation.setDockHint(false);
+  publishWindowState("dock");
+  if (presentation.docked) startDockHoverWatcher();
   save();
-  lastDragResult = { moved, started: true, at: Date.now() };
-  return lastDragResult;
+  return result;
 }
+function clearDrag() {
+  clearInterval(dragTimer);
+  dragSession = null;
+  lastDragResult = null;
+  nativeDrag.stop();
+}
+
+function stopWindowInteractions() {
+  clearTimeout(saveTimer);
+  clearInterval(topTimer);
+  clearDrag();
+  stopDockHoverWatcher();
+}
+
+async function runWindowAction(action) {
+  if (!windowIsOpen()) return;
+  if (action === "close") return win.close();
+  if (action === "minimize") return win.minimize();
+  if (!["dock", "floater", "expand", "undock"].includes(action)) return;
+  const revision = windowGeometry.revision;
+  while (windowAcceptsGeometryInput() && geometryTransition) await geometryTransition;
+  if (!windowAcceptsGeometryInput() || revision !== windowGeometry.revision) return;
+  if (action === "dock") return dockToEdge();
+  if (action === "floater" || (action === "undock" && presentation.docked)) return setFloater(true);
+  if (action === "expand") return setFloater(false);
+}
+
 app.whenReady().then(async () => {
   const bounds = clampBounds(
-    saved.normal || { width: 520, height: 500 },
+    profile.state.normal || noteSize,
     screen.getAllDisplays().map((d) => d.workArea),
     screen.getPrimaryDisplay().workArea,
     false,
   );
   win = new BrowserWindow({
     ...bounds,
-    minWidth: 420,
-    minHeight: 480,
+    minWidth: noteWindowLimits.minimum[0],
+    minHeight: noteWindowLimits.minimum[1],
     icon: join(projectRoot, "assets/app-icon.png"),
     frame: false,
     transparent: true,
@@ -613,10 +527,28 @@ app.whenReady().then(async () => {
       sandbox: true,
     },
   });
+  windowGeometry = createWindowGeometry(win, screen, { signal: session.signal });
+  if (profile.state.floating && !qa) {
+    const primary = screen.getPrimaryDisplay();
+    const target = profile.state.docked
+      ? dockBounds({ y: profile.state.dockY ?? 20 }, primary.workArea)
+      : clampBounds(
+          { ...profile.state.floater, ...floaterSize, y: win.getBounds().y },
+          screen.getAllDisplays().map((display) => display.workArea),
+          displayForWindow().workArea,
+          true,
+        );
+    const restoredPreference = await commitGeometry(target, profile.state.docked ? "docked" : "floater", {
+      display: primary,
+    });
+    // A fallback note stays usable without replacing the next startup preference.
+    protectStartupPreference = !restoredPreference;
+  }
+  if (!windowIsOpen()) return;
   keepOnTop();
   // Transparent Windows surfaces do not always propagate native visibility to Chromium.
   const syncPresentationVisibility = () => {
-    if (win.isDestroyed()) return;
+    if (!windowIsOpen()) return;
     const hidden = !win.isVisible() || win.isMinimized();
     void win.webContents
       .executeJavaScript(
@@ -627,6 +559,22 @@ app.whenReady().then(async () => {
   };
   for (const event of ["show", "hide", "minimize", "restore"])
     win.on(event, syncPresentationVisibility);
+  const suspendGeometry = () => {
+    if (!windowGeometry.suspend()) return;
+    save();
+    const hadDrag = Boolean(dragSession);
+    clearDrag();
+    if (hadDrag) publishWindowState("drag");
+    if (presentation.setDockHint(false)) publishWindowState("dock");
+    stopDockHoverWatcher();
+  };
+  const resumeGeometry = async () => {
+    if (!windowGeometry.resume() && !(geometryRecovery && windowGeometry.available)) return;
+    await legal();
+    startDockHoverWatcher();
+  };
+  for (const event of ["hide", "minimize"]) win.on(event, suspendGeometry);
+  for (const event of ["show", "restore"]) win.on(event, resumeGeometry);
   // Windows can reorder topmost windows on restore, shell changes or resume.
   for (const event of ["show", "restore", "leave-full-screen"])
     win.on(event, keepOnTop);
@@ -642,205 +590,74 @@ app.whenReady().then(async () => {
   win.on("move", handleMove);
   win.on("resize", () => {
     // Never replace a window region during native resize or pointer capture.
-    if (!dockTransitioning && !dragSession) scheduleSave();
+    if (!geometryTransition && !dragSession) scheduleSave();
   });
   win.on("blur", () => {
     if (dragSession) void endDrag("native-blur");
   });
-  win.on("close", (event) => {
-    save();
-    if (!replay && selected && !aborted) {
+  const window = win;
+  let closeNotification;
+  window.on("close", (event) => {
+    if (closeNotification) {
       event.preventDefault();
-      aborted = true;
-      void call(
-        "uiClosed",
-        { collab_id: selected },
-        { signal: AbortSignal.timeout(1500) },
-      )
-        .catch(() => {})
-        .finally(() => {
-          win.destroy();
-          app.quit();
-        });
+      return;
+    }
+    save();
+    closeNotification = session.reportWindowClose();
+    if (!closeNotification) session.close();
+    stopWindowInteractions();
+    if (closeNotification) {
+      event.preventDefault();
+      void closeNotification.catch(() => {}).finally(() => {
+        if (!window.isDestroyed()) window.destroy();
+        app.quit();
+      });
     }
   });
+  screen.on("display-removed", legal);
+  screen.on("display-metrics-changed", legal);
+  session.start();
+  await win.loadFile(join(projectRoot, "dist/ui/index.html"));
+  if (!windowIsOpen()) return;
+  win.showInactive();
   server = net.createServer((s) => {
-    s.once("data", () => s.end("ok\n"));
+    s.once("error", () => s.destroy());
+    s.once("data", () => s.end(windowIsOpen() ? "ok\n" : undefined));
   });
   server.on("error", () => {});
   server.listen(uiPipe);
-  screen.on("display-removed", legal);
-  screen.on("display-metrics-changed", legal);
-  if (replay) {
-    const p = process.argv[process.argv.indexOf("--replay") + 1];
-    const path =
-      p && !p.startsWith("--")
-        ? p
-        : join(projectRoot, "fixtures/ui-replay.jsonl");
-    events = readFileSync(path, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map(JSON.parse);
-    if (qa) {
-      globalThis.replayAll = events;
-      events = events.slice(0, 8);
-    }
-    cursor = events.at(-1)?.seq || 0;
-    connected = false;
-  } else void connect();
-  if (saved.floating && saved.docked && !qa) {
-    floating = true;
-    docked = true;
-    win.setResizable(false);
-    win.setMinimumSize(40, 40);
-    win.setMaximumSize(520, 100);
-    win.setBounds(
-      dockBounds({ y: saved.dockY ?? 20 }, screen.getPrimaryDisplay().workArea),
-    );
-  }
-  clipCompactWindow();
-  await win.loadFile(join(projectRoot, "dist/ui/index.html"));
-  win.showInactive();
-  if (docked) startDockHoverWatcher();
+  if (presentation.docked) startDockHoverWatcher();
   keepOnTop();
-  if (saved.floating && !qa && !docked) setFloater(true);
 });
-ipcMain.handle("bridge:snapshot", () =>
-  replay || !pageCache.history
-    ? snapshot()
-    : loadPage(selected, pageCache.history?.before || undefined),
-);
-ipcMain.handle("bridge:request", async (_event, method, params = {}) => {
-  if (method === "selected") {
-    if (replay) {
-      selected = params.id;
-      return { ok: true };
+registerDesktopIpc(ipcMain, {
+  snapshot: async () => decorate(await session.requestSnapshot()),
+  request: (method, params) => session.request(method, params),
+  window(action) {
+    void runWindowAction(action).catch((error) => console.warn("WINDOW_ACTION_FAILED", action, error));
+  },
+  dragStart: () => beginDrag(),
+  dragEnd: (reason) => endDrag(reason),
+  dockPreview: (value = true) => setDockPreview(value),
+  copy(text) {
+    if (!windowIsOpen()) return false;
+    clipboard.writeText(String(text));
+    return true;
+  },
+  async openArtifact(eventId, folder) {
+    const path = await session.resolveArtifactPath(eventId);
+    if (!windowIsOpen()) return false;
+    if (folder) shell.showItemInFolder(path);
+    else {
+      const error = await shell.openPath(path);
+      if (error) throw new Error(error);
     }
-    if (selected === params.id && pageCache.collaboration?.id === params.id)
-      return { ok: true };
-    historyStack = [];
-    await loadPage(params.id);
-    return { ok: true };
-  }
-  if (!replay && method === "historyPage") {
-    if (params.direction === "older" && pageCache.history?.has_older) {
-      historyStack.push(pageCache.history.before);
-      await loadPage(selected, pageCache.history.oldest);
-    } else if (params.direction === "newer" && historyStack.length)
-      await loadPage(selected, historyStack.pop() || undefined);
-    else if (params.direction === "latest") {
-      historyStack = [];
-      await loadPage(selected);
-    }
-    return { ok: true };
-  }
-  if (!replay && method === "historyIndex") {
-    indexOffset = Math.max(
-      0,
-      indexOffset + (params.direction === "older" ? 25 : -25),
-    );
-    return refreshIndex();
-  }
-  if (replay) {
-    if (method === "replayNext" && qa) {
-      const next = globalThis.replayAll
-        .filter((e) => e.seq > cursor)
-        .slice(0, params.count || 1);
-      next.forEach(accept);
-      return { count: next.length };
-    }
-    if (method === "stop") {
-      const e = {
-        schema_version: 2,
-        seq: ++cursor,
-        id: `replay-stop-${cursor}`,
-        time: new Date().toISOString(),
-        type: "collaboration.stopped",
-        collab_id: params.collab_id,
-        epoch: params.epoch + 1,
-        data: { reason: "replay_user" },
-      };
-      events.push(e);
-      push({ type: "events", events: [e] });
-      return { state: "stopped" };
-    }
-    if (method === "readRef") {
-      try {
-        return readFileSync(params.path, "utf8");
-      } catch {
-        return "回放记录没有附带完整输出。";
-      }
-    }
-    throw new Error("事件回放模式不执行真实协作控制");
-  }
-  if (
-    ![
-      "create",
-      "send",
-      "stop",
-      "review",
-      "reviewArtifact",
-      "retryTask",
-      "complete",
-      "readRef",
-      "capabilities",
-      "deliver",
-      "modelOptions",
-      "taskEvents",
-    ].includes(method)
-  )
-    throw new Error("Unsupported UI action");
-  return call(method, params);
-});
-ipcMain.on("bridge:window", async (_event, action) => {
-  if (["dock", "floater", "expand", "undock"].includes(action)) {
-    while (dockTransitioning && !aborted)
-      await new Promise((resolve) => setTimeout(resolve, 16));
-    if (aborted || !win || win.isDestroyed()) return;
-  }
-  if (action === "dock") dockToEdge();
-  if (action === "minimize") win.minimize();
-  if (action === "floater") setFloater(true);
-  if (action === "expand") setFloater(false);
-  if (action === "undock") void undockFloater();
-  if (action === "close") win.close();
-});
-ipcMain.handle("bridge:drag-start", () => beginDrag());
-ipcMain.handle("bridge:drag-end", (_event, reason) => endDrag(reason));
-ipcMain.handle("bridge:dock-preview", (_event, value = true) =>
-  setDockPreview(value),
-);
-ipcMain.handle("bridge:copy", (_event, text) => {
-  clipboard.writeText(String(text));
-  return true;
-});
-ipcMain.handle("bridge:artifact", async (_event, eventId, folder) => {
-  const e = replay ? events.find(
-    (e) => e.id === eventId && e.type === "artifact.delivered",
-  ) : await call("artifact",{event_id:eventId,collab_id:selected});
-  if (!e) throw new Error("Unknown artifact");
-  const path = e.data.path;
-  if (
-    createHash("sha256").update(readFileSync(path)).digest("hex") !==
-    e.data.sha256
-  )
-    throw new Error("文件内容已变化，哈希不匹配");
-  if (folder) shell.showItemInFolder(path);
-  else {
-    const error = await shell.openPath(path);
-    if (error) throw new Error(error);
-  }
-  return true;
+    return true;
+  },
 });
 app.on("window-all-closed", () => app.quit());
 app.on("before-quit", () => {
-  aborted = true;
-  clearTimeout(saveTimer);
-  stopInputMonitor();
-  clearInterval(topTimer);
-  clearInterval(dragTimer);
-  stopDockHoverWatcher();
-  abortController?.abort();
+  save();
+  session.close();
+  stopWindowInteractions();
   server?.close();
-  clearTimeout(batchTimer);
 });

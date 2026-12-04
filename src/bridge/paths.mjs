@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
+
 export const dataHome =
   process.env.AGENTSBRIDGE_HOME ||
   join(process.env.LOCALAPPDATA || homedir(), "AgentsBridge/mesh-v2");

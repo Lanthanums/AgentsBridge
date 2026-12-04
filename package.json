@@ -1,28 +1,41 @@
 {
   "name": "agentsbridge",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "main": "dist/desktop/main.mjs",
+  "imports": {
+    "#bridge/*": "./src/bridge/*"
+  },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "check:architecture": "node scripts/check-architecture.mjs",
+    "preview:avatars": "node scripts/build-avatar-preview.mjs",
+    "generate:icon": "node scripts/generate-app-icon.mjs",
     "test": "node --test tests/*.test.mjs",
     "start": "electron .",
     "replay": "electron . --replay",
+    "probe": "node scripts/probe-clis.mjs",
+    "probe:live": "node scripts/probe-clis.mjs --live",
+    "probe:protocols": "node scripts/probe-protocols.mjs --live",
     "verify:adapters": "node scripts/verify-adapters.mjs",
+    "verify:live": "node scripts/verify-live-mesh.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
     "verify:paging": "node scripts/verify-paging-ui.mjs",
-    "verify:resilience-ui": "node scripts/verify-resilience-ui.mjs",
+    "verify:memory": "node --expose-gc scripts/verify-history-memory.mjs",
+    "verify:models": "node scripts/verify-execution-adapters.mjs",
     "bridge": "node src/bridge/daemon.mjs",
     "mesh": "node scripts/mesh.mjs",
-    "benchmark": "node scripts/benchmark.mjs"
+    "benchmark": "node scripts/benchmark.mjs",
+    "package": "node scripts/package.mjs",
+    "install:local": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-local.ps1"
   },
   "dependencies": {
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },
   "devDependencies": {
-    "electron": "42.2.0",
+    "electron": "42.11.18",
     "esbuild": "0.28.1",
     "prettier": "3.8.1",
     "playwright": "1.58.2"

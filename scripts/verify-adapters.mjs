@@ -1,11 +1,12 @@
-import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createAdapter } from "../src/bridge/adapters/index.mjs";
 import { discover } from "../src/bridge/discover.mjs";
 import { dataHome } from "../src/bridge/paths.mjs";
-import { cliFingerprint } from "../src/bridge/probed.mjs";
+import { beginCliProbe } from "../src/bridge/probed.mjs";
+import { publishCliCapabilities } from "./publish-cli-capabilities.mjs";
 
 const supported = ["codex", "dsh", "kimi", "cursor"];
 const requested = process.argv.slice(2);
@@ -34,8 +35,7 @@ for (const kind of new Set(requested)) {
   const marker = randomBytes(6).toString("hex");
   let adapter;
   try {
-    const fingerprint = cliFingerprint(specs[kind]);
-    if (!specs[kind].available || !fingerprint) throw new Error("CLI_NOT_INSTALLED");
+    const confirmFingerprint = beginCliProbe(kind, specs[kind]);
     adapter = createAdapter(kind, { specs, probe: true });
     await bounded(() => adapter.start({ cwd: workspace }), "START");
     const first = await bounded(() => adapter.send(
@@ -52,12 +52,9 @@ for (const kind of new Set(requested)) {
       throw new Error("RESUME_UNVERIFIED");
     await adapter.destroy();
     adapter = undefined;
-    if (cliFingerprint(specs[kind]) !== fingerprint) throw new Error("CLI_CHANGED_DURING_PROBE");
-    const directory = join(dataHome, "cli-verifications");
-    mkdirSync(directory, { recursive: true });
-    const staged = join(directory, `${kind}-${process.pid}-${marker}.tmp`);
-    writeFileSync(staged, JSON.stringify({ verified: true, fingerprint, probed_at: new Date().toISOString() }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    renameSync(staged, join(directory, `${kind}.json`));
+    publishCliCapabilities(dataHome, {
+      [kind]: { verified: true, fingerprint: confirmFingerprint(), probed_at: new Date().toISOString() },
+    });
     console.log(`${kind}: verified fresh and resumed sessions`);
   } catch (error) {
     console.error(`${kind}: ${error.message}`);

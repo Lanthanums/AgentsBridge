@@ -1,6 +1,6 @@
-import { ensureBridge, call, subscribe } from "../src/bridge/client.mjs";
+import { ensureBridge } from "../src/bridge/client.mjs";
 const [method = "snapshot", json = "{}"] = process.argv.slice(2);
-await ensureBridge();
+const { call, subscribe } = await ensureBridge();
 if (method === "subscribe") {
   const p = JSON.parse(json);
   await subscribe(

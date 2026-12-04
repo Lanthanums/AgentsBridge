@@ -4,28 +4,6 @@ All harnesses use `src/bridge/mcp.mjs`; do not fork tool names or invent transpo
 The bridge is the authority; MCP is an optional producer of richer events. JSONL CLI
 observation, UI launch, control, journaling and replay work without MCP.
 
-## Local setup
-
-Build the project and verify the selected CLI from the repository root with
-`npm run build` and `npm run verify:adapters -- <agent>`. Register a local
-stdio server named `mesh` in the coordinator's MCP configuration:
-
-```json
-{
-  "command": "C:/path/to/node.exe",
-  "args": ["C:/path/to/AgentsBridge/src/bridge/mcp.mjs"],
-  "env": { "AGENTSBRIDGE_AGENT": "codex" }
-}
-```
-
-Use the real absolute paths and coordinator identity. If you override
-`AGENTSBRIDGE_HOME`, use the same value for the probe, desktop, and MCP server.
-Run `mesh_status` to confirm the connection, then give `mesh_create` an
-absolute workspace path, a self-contained goal, and the intended participants.
-Use `mesh_check` or `mesh_wait` with the task ID from `mesh_send`.
-
-## Tools
-
 | Tool                   | Parameters (required in bold)                                    | Authoritative event            |
 | ---------------------- | ---------------------------------------------------------------- | ------------------------------ |
 | mesh_create            | **cwd, goal**, project_id, title, participants[], upstream, budget_profile, budget, execution{agent:{model,reasoning_effort}} | collaboration.started |
@@ -45,13 +23,23 @@ Scope is enforced by the bridge, not by model instructions. User stop/review con
 is deliberately absent. The UI calls the owner's local control API directly.
 Unmanaged harnesses use the current-user endpoint token and must provide collab_id.
 When an SDK filters inherited environment variables, the bridge binds the real
-MCP process ancestry to a live managed CLI Job host before issuing a scoped token.
+MCP process ancestry to a live managed CLI Job host and returns the credential
+assigned to that worker at launch. Starting host retirement closes new bindings.
 `mesh_status.mesh` reports actor, binding (`explicit`, `process`, `unmanaged`),
 collab_id, epoch and delegate_depth. Managed sessions hide mesh_create; requests
 derive delegation depth from the active task and cannot exceed A→B→C (depth 2).
 send returns task_id immediately. Repeated ids with differing bodies are errors.
+The durable queue record confirms admission. If the request stopped after its
+message was saved, explicitly repeating the same ID and intent can finish
+admission under the current collaboration and budget limits. The original task
+ID and resolved recipient are reused. Older incomplete messages without an
+intent key return `TASK_ADMISSION_INCOMPLETE`.
+The tool schema accepts the legacy `mesh_send.from` field. MCP sets the
+effective sender to its configured actor.
 Messages are limited to 32 KiB; tool output and file contents are disk references.
 Stopping invalidates all scoped tokens and the epoch before process termination.
+Revoking a scoped token closes its incomplete HTTP requests before dispatch.
+Already dispatched requests follow each method's settlement and epoch rules.
 
 The creator's MCP actor is the collaboration coordinator. In the desktop UI the
 first recipient is the coordinator. Only that coordinator or the local owner may
@@ -66,14 +54,29 @@ applied only at a serialized turn boundary, without changing global CLI settings
 Call `mesh_models` for exact option IDs and supported strengths. DSH/Kimi use ACP
 configuration values (including provider-qualified IDs); Codex uses native
 model/effort fields; Cursor resolves a listed model family and strength to a real
-CLI variant. Unsupported combinations fail explicitly before a model turn.
+CLI variant. Cursor lists its exact native IDs in `native_variant_ids`. With no
+strength selected, an exact ID is used as listed. With explicit strength, a
+matching family takes precedence and uses its preferred `variants` entry.
+Unsupported combinations fail explicitly before a model turn.
 `execution.selected` records the choice, and `execution.configured` records the
 adapter's confirmation source. Parameter acceptance is not a claim about cloud
 provider routing beyond what the CLI reports. The desktop owner can use “调整模型后重试”
 to correct a failed task while preserving its retry/supersession relationship.
 
-Existing MCP clients must reconnect to refresh their tool schemas. Old requests
-with a named recipient remain valid and do not use automatic routing.
+Existing MCP clients must reconnect to refresh their tool schemas. Explicit
+requests to supported agents continue to use the specified recipient.
+
+### Choosing an Antigravity model
+
+| 合作需求 | 发起者的选择 |
+| --- | --- |
+| 日常编码、分析和调试，需要能力均衡的单模型 | 选 `antigravity`，在本轮模型目录可用时显式选 Gemini 4 Neon。 |
+| 一项工作需要连续规划、实现、测试和调整 | 选 `antigravity`，从 `mesh_models` 选 Orchestrator (Neon) 的 ID。Neon 负责规划、复杂判断和复核，Hydrogen 负责编辑、构建、跑测试并按计划验证。CLI 的 Orchestrator 使用固定思考配置，省略 `reasoning_effort`。 |
+| 希望由 Claude Opus 编写，或由 Hydrogen 做一项明确的验证 | 在 `antigravity` 目录中分别点选可用的独立模型，为对应任务写清交付物、验证命令和通过条件。本机 ACP 目录将 Claude Opus 列为独立模型。桌面 Antigravity App 的编排配置按账户和界面提供。 |
+
+发起人应写明接收方和模型需求。用 `mesh_models` 查看 Antigravity 当前提供的选项，并用 `execution.model` 指定模型。Orchestrator 的测试结果作为交付证据，AgentsBridge 仍由用户或指定 reviewer 验收。
+
+原生编排分工与账户限制见 [Antigravity 模型说明](https://antigravity.google/docs/models?app=antigravity) 和 [Neon 与 Hydrogen 的协作说明](https://antigravity.google/blog/gemini-4-neon-in-google-antigravity)。
 
 ### Task routing
 
@@ -130,15 +133,24 @@ Profile upgrades never lower an existing limit. An update is journaled along
 with its reason and reopens admission only if all exhausted limits are now
 above current usage. The collaboration's epoch and delegation depth limit of
 two do not change; a single over-hop request is rejected without blocking others.
+An update response reads the current budget, request count, and epoch after
+synchronous publication.
 
 Budget exhaustion rejects only new work requests. Admitted work, file delivery,
 result notification turns, and review still proceed. A notification is bounded
 to one per admitted request and remains subject to provider quota and per-task
 hard limits. Already admitted work can spend beyond the threshold. The budget
 tracks only usage reported by adapters, not a provider bill or prepaid balance.
+During synchronous result publication, request admission and the budget response
+include any resulting usage in the exhaustion check before its usage event is
+committed. The usage totals reflect committed records.
 Explicit user stop retains the terminal barrier.
 Queue timeouts measure dispatchable scheduler wait; time waiting for a busy CLI
 session, global capacity, or overlapping write ownership does not count.
+
+`mesh_wait` waits for a dispatched turn to finish settling within the requested
+deadline. Cancellation returns without waiting for process cleanup. When the
+deadline expires, the call returns the task's current state.
 
 Fallback: MCP connection failure must be visible in CLI diagnostics. Task replies,
 commands and native usage still arrive via the adapter. Users can declare artifacts

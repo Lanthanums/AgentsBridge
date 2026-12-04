@@ -1,0 +1,28 @@
+name: Verify AgentsBridge
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Prepare the pinned Electron runtime for desktop checks
+        run: node -e "require('electron')"
+      - run: npm run check:architecture
+      - run: npm run build
+      - run: npm test
+      - run: npm run package
+      - name: Verify paging in the staged Electron application
+        timeout-minutes: 5
+        run: npm run verify:paging -- --app ./release/AgentsBridge-v2/app
+      - name: Verify message reference replacement in Electron
+        timeout-minutes: 2
+        run: node scripts/verify-reference-preview.mjs

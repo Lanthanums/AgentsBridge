@@ -1,2 +1,10 @@
-* text=auto
-fixtures/** text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+src/ui/*.css text eol=lf
+src/ui/*.html text eol=lf
+native/jobhost.cs text eol=lf
+# Preserve the installed window helper's content-addressed source identity.
+native/window-input.cs text eol=crlf
+fixtures/* text eol=lf

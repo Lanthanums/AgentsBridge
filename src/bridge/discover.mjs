@@ -1,5 +1,12 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join, resolve, dirname } from "node:path";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import {
+  basename,
+  join,
+  resolve,
+  dirname,
+  delimiter,
+  isAbsolute,
+} from "node:path";
 import { homedir } from "node:os";
 const home = homedir();
 const local = process.env.LOCALAPPDATA || join(home, "AppData/Local");
@@ -7,71 +14,100 @@ const npm = join(
   process.env.APPDATA || join(home, "AppData/Roaming"),
   "npm/node_modules",
 );
-function newest(dir, file) {
+function newestVersionEntry(dir, ...files) {
   if (!existsSync(dir)) return null;
-  return (
-    readdirSync(dir)
-      .map((n) => join(dir, n, file))
-      .filter(existsSync)
-      .sort(
-        (a, b) => statSync(dirname(b)).mtimeMs - statSync(dirname(a)).mtimeMs,
-      )[0] || null
+  try {
+    let selected = null;
+    for (const name of readdirSync(dir)) {
+      const version = join(dir, name);
+      const paths = files.map((file) => join(version, file));
+      const priority = paths.findIndex(existsSync);
+      if (priority < 0 || (selected && priority > selected.priority)) continue;
+      const stat = statSync(version, { throwIfNoEntry: false });
+      if (!stat?.isDirectory()) continue;
+      if (
+        !selected ||
+        priority < selected.priority ||
+        stat.mtimeMs > selected.mtime
+      )
+        selected = { path: paths[priority], priority, mtime: stat.mtimeMs };
+    }
+    return selected?.path ?? null;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+function cursorSpec(override) {
+  if (override) return { command: override, args: [] };
+  // Cursor bundles Node and its entrypoint in the same Windows version directory.
+  const entry = newestVersionEntry(
+    join(local, "cursor-agent/versions"),
+    "index.js",
+    "node.exe",
   );
+  return entry && basename(entry) === "index.js"
+    ? { command: join(dirname(entry), "node.exe"), args: [entry] }
+    : { command: entry, args: [] };
 }
 function pathExe(names) {
-  for (const dir of (process.env.PATH || "").split(";"))
+  for (const dir of (process.env.PATH || "")
+    .split(delimiter)
+    .filter(isAbsolute))
     for (const n of names) {
       const p = join(dir, n);
       if (existsSync(p)) return p;
     }
   return null;
 }
-export function discover() {
+export function cliWorkingDirectory(cwd = process.cwd()) {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    // Discovery also serves incomplete paths while the user edits a draft.
+    return cwd;
+  }
+}
+
+export function discover({ cwd } = {}) {
+  let workspace;
+  function override(name) {
+    const path = process.env[name];
+    return path ? resolve(workspace ??= cliWorkingDirectory(cwd), path) : null;
+  }
   const specs = {
     codex: {
       command:
-        process.env.MESH_CODEX_EXE ||
-        newest(join(local, "OpenAI/Codex/bin"), "codex.exe"),
+        override("MESH_CODEX_EXE") ||
+        newestVersionEntry(join(local, "OpenAI/Codex/bin"), "codex.exe"),
       args: [],
     },
     dsh: {
       command: process.execPath,
       args: [
-        process.env.MESH_DSH_BIN || join(npm, "@deepseek-ai/dsh/lib/bin.js"),
+        override("MESH_DSH_BIN") || join(npm, "@deepseek-ai/dsh/lib/bin.js"),
       ],
     },
     kimi: {
       command: process.execPath,
       args: [
-        process.env.MESH_KIMI_MAIN ||
+        override("MESH_KIMI_MAIN") ||
           join(npm, "@moonshot-ai/kimi-code/dist/main.mjs"),
       ],
     },
-    cursor: {
-      command:
-        process.env.MESH_CURSOR_EXE ||
-        newest(join(local, "cursor-agent/versions"), "node.exe"),
-      args: [],
-    },
+    cursor: cursorSpec(override("MESH_CURSOR_EXE")),
     claude: {
-      command: process.env.MESH_CLAUDE_EXE || pathExe(["claude.exe"]),
+      command: override("MESH_CLAUDE_EXE") || pathExe(["claude.exe"]),
       args: [],
     },
-    gemini: {
+    antigravity: {
       command:
-        process.env.MESH_GEMINI_EXE ||
-        (existsSync(join(npm, "@google/gemini-cli/dist/index.js"))
-          ? process.execPath
-          : null),
-      args: [join(npm, "@google/gemini-cli/dist/index.js")],
+        override("MESH_ANTIGRAVITY_EXE") ||
+        pathExe(["agy.exe", "agy"]) ||
+        join(local, "agy/bin/agy.exe"),
+      args: [],
     },
   };
-  // Cursor's official Windows distribution bundles Node and an entrypoint. Never drive its TUI.
-  const cursorMain = newest(join(local, "cursor-agent/versions"), "index.js");
-  if (cursorMain && !process.env.MESH_CURSOR_EXE) {
-    specs.cursor.command = join(dirname(cursorMain), "node.exe");
-    specs.cursor.args = [cursorMain];
-  }
   return Object.fromEntries(
     Object.entries(specs).map(([k, s]) => [
       k,

@@ -1,4 +1,4 @@
-# AgentsBridge v1.0
+# AgentsBridge v3.0
 
 简体中文 · [English](README.en.md)
 
@@ -22,6 +22,8 @@ AgentsBridge 是一个面向 Windows 的本地多智能体协作工具。它以�
 | 停止 | 提升协作 epoch，拦截迟到结果、回调和派工；独立清理进程树 |
 
 声明写范围用于防止桥内调度冲突，**不是**文件系统沙箱。实际权限、鉴权和计费仍由 CLI 及供应商决定。
+
+v3.0 加入 Antigravity ACP、模型选择和推理强度设置，更新了历史分页、会话恢复和原生悬浮条。Antigravity 在启动时协商能力。
 
 ## 快速开始
 

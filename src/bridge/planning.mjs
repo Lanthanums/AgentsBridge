@@ -1,65 +1,16 @@
-import { readFileSync } from "node:fs";
-import { discover } from "./discover.mjs";
-import { verifiedCapabilities } from "./probed.mjs";
+import profiles from "./model-profiles.json" with { type: "json" };
 
-export const budgetProfiles = Object.freeze({
-  small: Object.freeze({
-    max_rounds: 24,
-    max_hops: 48,
-    max_tokens: 600000,
-    max_cost_usd: 15,
-  }),
-  standard: Object.freeze({
-    max_rounds: 48,
-    max_hops: 96,
-    max_tokens: 1500000,
-    max_cost_usd: 30,
-  }),
-  complex: Object.freeze({
-    max_rounds: 96,
-    max_hops: 128,
-    max_tokens: 4500000,
-    max_cost_usd: 65,
-  }),
-});
-export const budgetCeiling = Object.freeze({
-  max_rounds: 256,
-  max_hops: 256,
-  max_tokens: 12000000,
-  max_cost_usd: 150,
-});
+export const agentProfiles = Object.freeze(profiles.agents);
 
-export function resolveBudget(profile, patch, current) {
-  if (
-    profile !== undefined &&
-    (typeof profile !== "string" || !Object.hasOwn(budgetProfiles, profile))
-  )
-    throw new Error("INVALID_BUDGET_PROFILE");
-  if (!patch || typeof patch !== "object" || Array.isArray(patch))
-    throw new Error("INVALID_BUDGET");
-  const preset = profile === undefined ? {} : budgetProfiles[profile];
-  const next = current ? { ...current } : { ...budgetProfiles.standard };
-  for (const [key, value] of Object.entries(preset))
-    next[key] = current ? Math.max(current[key], value) : value;
-  for (const [key, value] of Object.entries(patch)) {
-    if (
-      !Object.hasOwn(budgetCeiling, key) ||
-      !Number.isFinite(value) ||
-      value <= 0 ||
-      value > budgetCeiling[key] ||
-      (key !== "max_cost_usd" && !Number.isSafeInteger(value))
-    )
-      throw new Error(`INVALID_BUDGET_LIMIT: ${key}`);
-    if (current && value < current[key])
-      throw new Error(`BUDGET_CANNOT_DECREASE: ${key}`);
-    next[key] = value;
-  }
-  return next;
-}
-
-export const agentProfiles = Object.freeze(JSON.parse(
-  readFileSync(new URL("./model-profiles.json", import.meta.url), "utf8"),
-).agents);
+export const googleCollaborationRules = [
+  "Choose antigravity for the Antigravity model catalog or native orchestration.",
+  "Use Gemini 4 Neon for balanced everyday coding when available.",
+  "For native coordination of a multi-step task, select Orchestrator (Neon) by its mesh_models ID and omit reasoning_effort.",
+  "Neon plans and reviews, and Hydrogen handles edits, builds and tests.",
+  "Assign Claude Opus or Hydrogen as standalone models for explicit authoring or verification tasks.",
+  "Check the current model options with mesh_models and target antigravity explicitly.",
+  "Internal model checks supply evidence for AgentsBridge acceptance by the user or designated reviewer.",
+].join(" ");
 export const workKinds = [
   "routine",
   "backend",
@@ -94,15 +45,6 @@ export function normalizeRouting(routing) {
       ? {}
       : { acceptance: routing.acceptance.trim() }),
   };
-}
-
-export function availableWorkers() {
-  return Object.entries(discover())
-    .filter(
-      ([agent, spec]) =>
-        spec.available && verifiedCapabilities(agent, spec),
-    )
-    .map(([agent]) => agent);
 }
 
 export function routeTask(routing, eligible) {

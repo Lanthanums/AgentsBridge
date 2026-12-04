@@ -4,12 +4,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAdapter } from "../src/bridge/adapters/index.mjs";
 import { discover, projectRoot } from "../src/bridge/discover.mjs";
-import { isolatedCodexArgs } from "../src/bridge/adapters/base.mjs";
+import { isolatedCodexArgs } from "../src/bridge/adapters/codex.mjs";
 import { launch } from "../src/bridge/process.mjs";
-const exec = promisify(execFile),
-  specs = discover();
-const cwd = join(projectRoot, "private/probe-workspace");
+import { cliProbeWorkspace as cwd } from "./cli-probe-paths.mjs";
 mkdirSync(cwd, { recursive: true });
+const exec = promisify(execFile),
+  specs = discover({ cwd });
 const kinds = process.argv
   .find((x) => x.startsWith("--agents="))
   ?.split("=")[1]
@@ -162,7 +162,7 @@ try {
               ok: results.every(Boolean),
             });
           } else {
-            const a = createAdapter(kind);
+            const a = createAdapter(kind, { specs });
             try {
               const t = performance.now();
               const p = a.start({ cwd });

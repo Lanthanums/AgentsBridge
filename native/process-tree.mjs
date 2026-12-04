@@ -29,23 +29,22 @@ export async function processAncestors(
   const chain = [],
     seen = new Set();
   let current = pid;
-  for (let i = 0; current > 0 && i < 32; i++) {
+  while (current > 0) {
     if (seen.has(current)) throw new Error("PROCESS_ANCESTRY_CYCLE");
     seen.add(current);
     chain.push(current);
     const child = processes.get(current);
-    if (!child) break;
     const parentId = Number(child.ParentProcessId);
-    const parent = parentId > 0 ? processes.get(parentId) : undefined;
-    if (parent) {
-      if (!child.CreatedUtc || !parent.CreatedUtc)
-        throw new Error("PROCESS_CREATION_TIME_UNAVAILABLE");
-      // Fixed-width UTC timestamps preserve WMI precision when compared as strings.
-      // A newer process using this PID cannot be the original parent.
-      if (parent.CreatedUtc > child.CreatedUtc)
-        return { chain, reusedParent: parentId };
-    }
+    if (!(parentId > 0)) break;
+    const parent = processes.get(parentId);
+    if (!parent) return { chain, unverifiedParent: parentId };
+    if (!child.CreatedUtc || !parent.CreatedUtc)
+      throw new Error("PROCESS_CREATION_TIME_UNAVAILABLE");
+    // Fixed-width UTC timestamps preserve WMI precision when compared as strings.
+    // A newer process using this PID cannot be the original parent.
+    if (parent.CreatedUtc > child.CreatedUtc)
+      return { chain, unverifiedParent: parentId };
     current = parentId;
   }
-  return { chain, reusedParent: null };
+  return { chain, unverifiedParent: null };
 }

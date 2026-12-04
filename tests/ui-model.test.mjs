@@ -4,6 +4,7 @@ import { placeMessageChips } from "../src/ui/chip-layout.mjs";
 import { avatarStateFor, projectAvatarEvent } from "../src/ui/avatar-state.mjs";
 import {
   emptyModel,
+  hydrateSnapshot,
   project,
   positions,
   agentLabel,
@@ -17,6 +18,43 @@ import {
   roundedWindowShape,
   rightEdgeGap,
 } from "../src/desktop/window.mjs";
+
+test("message ownership and arrival timing follow the envelope and the visible projection", () => {
+  const start = { id: "start", seq: 1, type: "collaboration.started", collab_id: "c", data: {} };
+  const original = project(emptyModel(), [start]);
+  const message = {
+    id: "message-envelope", seq: 2, collab_id: "c", task_id: "task-envelope",
+    time: "2026-12-04T10:00:00.000Z", type: "message.sent",
+    data: {
+      id: "payload-id", collab_id: "payload-collaboration", task_id: "payload-task",
+      seq: 99, time: "1999-01-01T00:00:00.000Z",
+      type: "request", from: "codex", to: "kimi", body: "visible",
+    },
+  };
+  const duplicateId = { ...message, id: "another-envelope", seq: 3 };
+  const hidden = Array.from({ length: 70 }, (_, i) => ({
+    ...message, id: `hidden-${i}`, seq: i + 4, data: { internal: true, body: "hidden" },
+  }));
+  const completed = {
+    id: "task-completed", seq: 74, collab_id: "c",
+    task_id: "task-envelope", type: "task.completed", data: {},
+  };
+  const projected = project(original, [message, duplicateId, ...hidden, completed], 800);
+  assert.deepEqual(projected.messages.map(({ id }) => id), [message.id, duplicateId.id]);
+  const [first] = projected.messages;
+  for (const field of ["id", "collab_id", "task_id", "seq", "time"])
+    assert.equal(first[field], message[field]);
+  assert.deepEqual(projected.arrivals, new Map([[message.id, 800], [duplicateId.id, 800], [completed.id, 800]]));
+  assert.equal(original.arrivals.size, 0);
+  assert.equal(projected.cursor, completed.seq);
+  const history = hydrateSnapshot({
+    cursor: projected.cursor,
+    collaboration: projected.collaborations.c,
+    history: { events: [message, duplicateId, ...hidden] },
+  });
+  assert.deepEqual(history.messages, projected.messages);
+  assert.equal(history.arrivals.size, 0);
+});
 
 test("budget and independent notification warnings survive replay and clear only the recovered notification", () => {
   const events = [
@@ -37,10 +75,10 @@ test("budget and independent notification warnings survive replay and clear only
   const partial = project(emptyModel(), events.slice(0, 4));
   const result = project(partial, events.slice(4));
   assert.deepEqual(result, project(emptyModel(), events));
-  assert.equal(partial.collaborations.c.notification_error, "network");
+  assert.equal(partial.collaborations.c.notification_failures.at(-1).error, "network");
   assert.equal(partial.collaborations.c.budget_exhausted.reason, "usage_budget");
-  assert.equal(result.collaborations.c.notification_error, "quota");
-  assert.equal(result.collaborations.c.budget_exhausted, null);
+  assert.equal(result.collaborations.c.notification_failures.at(-1).error, "quota");
+  assert.equal(Object.hasOwn(result.collaborations.c, "budget_exhausted"), false);
   assert.equal(result.collaborations.c.budget.max_tokens, 500000);
   assert.equal(result.collaborations.c.epoch, 1);
   assert.equal(result.collaborations.c.state, "active");

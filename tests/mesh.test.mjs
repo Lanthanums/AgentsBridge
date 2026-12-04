@@ -8,12 +8,15 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  rmSync,
+  unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Journal } from "../src/bridge/journal.mjs";
 import { Engine } from "../src/bridge/engine.mjs";
-import { AcpAdapter } from "../src/bridge/adapters/base.mjs";
+import { callEndpoint } from "../src/bridge/client.mjs";
+import { AcpAdapter } from "../src/bridge/adapters/acp.mjs";
 import { CodexAdapter } from "../src/bridge/adapters/codex.mjs";
 import { launch, killTree } from "../src/bridge/process.mjs";
 import { startDaemon } from "../src/bridge/daemon.mjs";
@@ -155,6 +158,14 @@ test("complete requires review, rejected work continues, accepted handoff create
   const s = setup();
   try {
     const r = s.engine.send({ collab_id: s.c.id, to: "dsh", body: "do" });
+    const paths = ["unchanged", "changed", "missing"].map((name) =>
+      join(s.home, name + ".txt"),
+    );
+    const deliveries = [];
+    for (const path of paths) {
+      writeFileSync(path, "original");
+      deliveries.push(await s.engine.deliver({ collab_id: s.c.id, task_id: r.task_id, path }));
+    }
     await delay(5);
     s.adapters[0].finish();
     await s.engine.wait(r.task_id);
@@ -169,11 +180,26 @@ test("complete requires review, rejected work continues, accepted handoff create
     s.engine.complete({ collab_id: s.c.id, summary: "fixed" });
     await s.engine.review({ collab_id: s.c.id, accept: true });
     assert.equal(s.c.state, "done");
-    const n = s.engine.create({
+    writeFileSync(paths[1], "updated after acceptance");
+    unlinkSync(paths[2]);
+    const n = await s.engine.create({
       cwd: s.home,
       goal: "Next goal",
       upstream: s.c.id,
     });
+    const inherited = n.upstream.artifacts;
+    assert.deepEqual(inherited.map((item) => item.current_status), [
+      "unchanged",
+      "changed",
+      "missing",
+    ]);
+    assert.deepEqual(
+      inherited.map((item) => item.sha256),
+      deliveries.map((item) => item.sha256),
+    );
+    assert.equal(inherited[0].current_sha256, deliveries[0].sha256);
+    assert.notEqual(inherited[1].current_sha256, deliveries[1].sha256);
+    assert.equal(inherited[2].current_sha256, undefined);
     const next = s.engine.send({ collab_id: n.id, to: "dsh", body: "new" });
     await delay(5);
     assert.notEqual(s.adapters[0].sessionId, s.adapters[1].sessionId);
@@ -196,14 +222,14 @@ test("file acceptance stays independent; all assigned work must succeed and revi
     const second = send("kimi", "Return findings as text");
     const path = join(s.home, "result.txt");
     writeFileSync(path, "version 1");
-    const v1 = s.engine.deliver({ collab_id, task_id: first.task_id, path });
+    const v1 = await s.engine.deliver({ collab_id, task_id: first.task_id, path });
     s.engine.reportCompletion({
       collab_id,
       task_id: first.task_id,
       summary: "File ready",
     });
     assert.equal(
-      s.engine.reviewArtifact({ collab_id, artifact_id: v1.event_id }).state,
+      (await s.engine.reviewArtifact({ collab_id, artifact_id: v1.event_id })).state,
       "active",
     );
     assert.throws(submit, /TASKS_STILL_RUNNING/);
@@ -244,9 +270,9 @@ test("file acceptance stays independent; all assigned work must succeed and revi
       s.engine.review({ collab_id, review_id: review.review_id, accept: true }),
       /ARTIFACT_CHANGED/,
     );
-    const v2 = s.engine.deliver({ collab_id, task_id: followUp.task_id, path });
-    assert.throws(
-      () => s.engine.reviewArtifact({ collab_id, artifact_id: v1.event_id }),
+    const v2 = await s.engine.deliver({ collab_id, task_id: followUp.task_id, path });
+    await assert.rejects(
+      s.engine.reviewArtifact({ collab_id, artifact_id: v1.event_id }),
       /ARTIFACT_VERSION_STALE/,
     );
     assert.equal(s.c.artifact_reviews[v2.event_id], undefined);
@@ -271,7 +297,7 @@ test("artifact manifest hashes bytes, rejects out-of-workspace references", asyn
     const r = s.engine.send({ collab_id: s.c.id, to: "dsh", body: "file" });
     const path = join(s.home, "result.txt");
     writeFileSync(path, "abc");
-    const a = s.engine.deliver({
+    const a = await s.engine.deliver({
       collab_id: s.c.id,
       task_id: r.task_id,
       path,
@@ -284,8 +310,7 @@ test("artifact manifest hashes bytes, rejects out-of-workspace references", asyn
     assert.ok(
       existsSync(join(s.home, "collaborations", s.c.id, "manifest.json")),
     );
-    assert.throws(
-      () =>
+    await assert.rejects(
         s.engine.deliver({
           collab_id: s.c.id,
           task_id: r.task_id,
@@ -314,18 +339,27 @@ test("bounded queue preserves serialized work beyond queue timeout; stop still c
     await s.close();
   }
 });
-test("queue timeout still reports an eligible task that the scheduler never dispatches", async () => {
-  const s = setup({ queueTimeoutMs: 10 });
-  try {
-    s.engine.pump = () => {};
-    const q = s.engine.send({ collab_id: s.c.id, to: "kimi", body: "work" });
-    s.engine.monitor();
-    s.engine.check(q.task_id).queue_ready_since = Date.now() - 20;
-    s.engine.monitor();
-    assert.equal(s.engine.check(q.task_id).error, "QUEUE_TIMEOUT");
-  } finally {
-    await s.close();
-  }
+test("queue timeout still reports an eligible task that the scheduler never dispatches", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "ab-queue-clock-"));
+  const daemon = await startDaemon({ home, engineOptions: { queueTimeoutMs: 10, ui: async () => {} } });
+  t.after(() => daemon.close());
+  const { engine, descriptor } = daemon;
+  clearInterval(engine.timer);
+  engine.pump = () => {};
+  const collaboration = engine.create({ cwd: home, goal: "Queue clock fixture" });
+  const { task_id } = engine.send({ collab_id: collaboration.id, to: "kimi", body: "work" });
+  const readyAt = Date.now();
+  engine.monitor(readyAt);
+  const queued = await callEndpoint(descriptor, "check", { task_id });
+  const history = await callEndpoint(descriptor, "history", { collab_id: collaboration.id });
+  assert.equal(Object.hasOwn(queued, "queue_ready_since"), false);
+  assert.deepEqual(history.collaboration.tasks[task_id], queued);
+  engine.monitor(readyAt + 10);
+  assert.equal(engine.check(task_id).state, "queued");
+  engine.monitor(readyAt + 11);
+  const failed = await callEndpoint(descriptor, "wait", { task_id });
+  assert.equal(failed.error, "QUEUE_TIMEOUT");
+  assert.equal(Object.hasOwn(failed, "queue_ready_since"), false);
 });
 
 for (const blocker of ["session", "capacity", "ownership"]) {
@@ -381,7 +415,7 @@ test("coordinator quota failure preserves worker delivery and does not awaken th
     await s.engine.wait(lead.task_id);
     const path = join(s.home, "worker.txt");
     writeFileSync(path, "durable worker result");
-    const artifact = s.engine.deliver({
+    const artifact = await s.engine.deliver({
       collab_id,
       task_id: child.task_id,
       path,
@@ -401,8 +435,7 @@ test("coordinator quota failure preserves worker delivery and does not awaken th
       ),
     );
     assert.equal(
-      s.engine.reviewArtifact({ collab_id, artifact_id: artifact.event_id })
-        .accepted,
+      (await s.engine.reviewArtifact({ collab_id, artifact_id: artifact.event_id })).accepted,
       true,
     );
     assert.throws(
@@ -494,7 +527,7 @@ test("usage budget drains admitted work, preserves manifests and still permits u
     );
     const path = join(s.home, "after-budget.txt");
     writeFileSync(path, "completed after budget exhausted");
-    const artifact = s.engine.deliver({
+    const artifact = await s.engine.deliver({
       collab_id,
       task_id: next.task_id,
       path,
@@ -523,23 +556,36 @@ test("usage budget drains admitted work, preserves manifests and still permits u
   }
 });
 
-test("silence is inferred without killing; hard limit retries exact session only once", async () => {
+test("silence is inferred without killing; hard limit retries exact session only once", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const s = setup({ quietMs: 5, hardMs: { dsh: 45 } });
+  clearInterval(s.engine.timer);
   try {
     const r = s.engine.send({ collab_id: s.c.id, to: "dsh", body: "silent" });
-    await delay(12);
+    await new Promise(setImmediate);
+    assert.equal(typeof s.adapters[0]?.finish, "function");
+    t.mock.timers.tick(12);
     s.engine.monitor();
     assert.equal(s.c.participants.dsh.state, "thinking");
     assert.ok(!s.adapters[0].destroyed);
-    await delay(40);
+    const id = "reused-command";
+    s.adapters[0].emit("event", { type: "tool", data: { id, status: "in_progress" } });
+    s.adapters[0].emit("event", { type: "tool_output", data: { toolCallId: id, text: "first attempt" } });
+    t.mock.timers.tick(40);
     s.engine.monitor();
-    await delay(10);
+    await new Promise(setImmediate);
     assert.equal(s.adapters.length, 2);
     assert.equal(s.adapters[1].sessionId, s.adapters[0].sessionId);
-    await delay(50);
+    assert.equal(typeof s.adapters[1].finish, "function");
+    s.adapters[1].emit("event", { type: "tool", data: { id, status: "in_progress" } });
+    s.adapters[1].emit("event", { type: "tool_output", data: { toolCallId: id, text: "resumed attempt" } });
+    s.adapters[1].emit("event", { type: "tool", data: { id, status: "completed" } });
+    const [completed] = s.log.commandHistory({ task_id: r.task_id }).events;
+    assert.equal(completed.type, "command.completed");
+    assert.equal(completed.data.summary, "resumed attempt");
+    t.mock.timers.tick(50);
     s.engine.monitor();
-    await delay(10);
-    assert.equal(s.engine.check(r.task_id).state, "failed");
+    assert.equal((await s.engine.wait(r.task_id)).state, "failed");
     assert.equal(s.adapters.length, 2);
   } finally {
     await s.close();
@@ -604,7 +650,7 @@ test("restart never blindly replays effects or spawns agents", async () => {
   s.engine.send({ collab_id: s.c.id, to: "dsh", body: "unfinished" });
   await delay(5);
   clearInterval(s.engine.timer);
-  s.engine.closed = true;
+  s.engine.prepareShutdown();
   s.c.epoch++;
   s.log.close();
   let calls = 0;
@@ -640,6 +686,136 @@ test("ACP adapter validates resume identity before prompt and surfaces tool life
     }
   } finally {
     await a.destroy();
+  }
+});
+test("ACP command history retains sparse output and honors explicit replacement", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ab-sparse-tool-output-"));
+  class SparseToolAdapter extends AcpAdapter {
+    start(options) {
+      return super.start({
+        ...options,
+        env: { ...options.env, FAKE_MODE: "sparse_tools" },
+      });
+    }
+  }
+  try {
+    const daemon = await startDaemon({
+      home,
+      engineOptions: {
+        ui: async () => {},
+        factory: (kind) => new SparseToolAdapter(kind, {
+          command: process.execPath,
+          args: [fixture],
+          available: true,
+        }),
+      },
+    });
+    const rpc = (op, params) => callEndpoint(daemon.descriptor, op, params);
+    let taskId;
+    let page;
+    try {
+      const { id } = await rpc("create", { cwd: home, goal: "Report tool output", participants: ["dsh"] });
+      const { task_id } = await rpc("send", { collab_id: id, to: "dsh", body: "Report version" });
+      taskId = task_id;
+      assert.equal((await rpc("wait", { task_id, ms: 10000 })).state, "completed");
+      page = await rpc("taskEvents", { task_id });
+      const expected = {
+        sparse: "v24.0.0",
+        "null-output": "v24.0.0",
+        empty: "",
+        zero: 0,
+        false: false,
+        structured: [{ type: "content", content: { type: "text", text: "structured output" } }],
+      };
+      assert.equal(page.events.length, Object.keys(expected).length);
+      for (const { id: eventId, type, data } of page.events) {
+        assert.equal(type, "command.completed");
+        assert.equal(data.command, "Report version");
+        assert.ok(page.started_at_by_event[eventId]);
+        const output = expected[data.id];
+        assert.equal(data.summary, typeof output === "string" ? output : JSON.stringify(output), data.id);
+        assert.equal(
+          await rpc("readRef", { path: data.output_ref.path }),
+          typeof output === "string" ? output : JSON.stringify(output, null, 2),
+          data.id,
+        );
+      }
+    } finally {
+      await daemon.close({ preserve: true });
+    }
+    const reopened = new Journal(home);
+    try {
+      assert.deepEqual(reopened.commandHistory({ task_id: taskId }), page);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+test("Codex command history uses streamed output only when the final snapshot is absent", async () => {
+  const home = mkdtempSync(join(tmpdir(), "ab-codex-tool-output-"));
+  class FixtureCodex extends CodexAdapter {
+    start(options) {
+      return super.start({ ...options, env: { ...options.env, FAKE_MODE: "codex_tools" } });
+    }
+  }
+  try {
+    const daemon = await startDaemon({
+      home,
+      engineOptions: {
+        ui: async () => {},
+        factory: () => new FixtureCodex({ command: process.execPath, args: [fixture], available: true }),
+      },
+    });
+    const rpc = (op, params) => callEndpoint(daemon.descriptor, op, params);
+    const pages = new Map();
+    try {
+      const { id } = await rpc("create", { cwd: home, goal: "Report tool output", participants: ["codex"] });
+      const expected = [
+        { streamed: "alpha omega", omitted: "only this", "explicit-empty": "", aggregate: "full snapshot" },
+        { unfinished: "" },
+        { buffered: "final", oversized: "a".repeat(1024 * 1024 - 1) + "\n[Command output truncated]\n" },
+      ];
+      for (const outputs of expected) {
+        const { task_id } = await rpc("send", { collab_id: id, to: "codex", body: "Report tools" });
+        const result = await rpc("wait", { task_id, ms: 10000 });
+        assert.equal(result.state, "completed");
+        const page = await rpc("taskEvents", { task_id });
+        pages.set(task_id, page);
+        const completed = page.events.filter(({ type }) => type === "command.completed");
+        const captured = Object.fromEntries(await Promise.all(completed.map(async ({ data }) => {
+          const text = await rpc("readRef", { path: data.output_ref.path });
+          assert.equal(text.length, outputs[data.id]?.length, data.id);
+          assert.equal(text.slice(0, 500), data.summary, data.id);
+          return [data.id, text];
+        })));
+        assert.deepEqual(captured, outputs);
+      }
+      const [firstTask] = pages.keys();
+      const history = (await rpc("events", { collab_id: id })).filter(({ task_id }) => task_id === firstTask);
+      const taskOutput = history.filter(({ type }) => type === "output.batch").map(({ data }) => data.summary).join("");
+      assert.equal(taskOutput, "alpha only thisomegasupersededprefixseparate turnlate diagnosticfixture reply");
+      const nativeBatches = await Promise.all(history
+        .filter(({ type }) => type === "cli.batch")
+        .map(({ data }) => rpc("readRef", { path: data.ref.path })));
+      const deltas = nativeBatches.join("").trimEnd().split("\n")
+        .map((line) => JSON.parse(line))
+        .filter(({ method }) => method === "item/commandExecution/outputDelta")
+        .map(({ params }) => params.delta);
+      assert.deepEqual(deltas, ["alpha ", "only this", "omega", "superseded", "prefix", "separate turn", "late diagnostic"]);
+    } finally {
+      await daemon.close({ preserve: true });
+    }
+    const reopened = new Journal(home);
+    try {
+      for (const [task_id, page] of pages)
+        assert.deepEqual(reopened.commandHistory({ task_id }), page);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
 test("Codex resume silent-new-session is rejected", async () => {

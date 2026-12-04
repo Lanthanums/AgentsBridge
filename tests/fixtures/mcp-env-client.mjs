@@ -29,6 +29,10 @@ export async function testFilteredMcp(){
      parent_pid: process.pid,
      mesh: status.mesh,
      create_exposed: list.tools.some(tool => tool.name === 'mesh_create'),
+     tool_names: list.tools.map(tool => tool.name),
+     public_tool_fields: list.tools.every(
+       tool => Object.keys(tool).join(',') === 'name,description,inputSchema',
+     ),
      routing_exposed: list.tools.find(tool => tool.name === 'mesh_send')?.inputSchema.properties.to.enum.includes('auto'),
      budget: updated,
    }));

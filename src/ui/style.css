@@ -2705,6 +2705,11 @@ kbd {
   font-size: var(--type-small);
   color: var(--text-soft);
 }
+.google-agent-guide {
+  margin: var(--space-2) 0 0;
+  color: var(--text-soft);
+  font-size: var(--type-small);
+}
 .agent-option {
   display: flex;
   align-items: center;

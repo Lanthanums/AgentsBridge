@@ -1,4 +1,12 @@
-export const avatarAgents = ["kimi", "dsh", "codex", "cursor"];
+import { artifactDelivered } from "../bridge/artifact-events.mjs";
+
+export const avatarAgents = [
+  "kimi",
+  "dsh",
+  "codex",
+  "cursor",
+  "antigravity",
+];
 
 export const avatarStates = {
   idle: { label: "空闲" },
@@ -40,7 +48,7 @@ const eventEffects = {
   "task.completed": "done",
   "task.failed": "error",
   "task.cancelled": "cancelled",
-  "artifact.delivered": "delivery",
+  [artifactDelivered]: "delivery",
 };
 
 // Renderer-only facts about the current CLI run and its most recent cue.
@@ -87,7 +95,9 @@ export function avatarStateFor(
     case "suspected_stall":
       return "stall";
     case "thinking":
-      return elapsedSeconds >= longThreshold ? "long" : "thinking";
+      return participant.inferred !== false && elapsedSeconds >= longThreshold
+        ? "long"
+        : "thinking";
     case "tool":
       return "tool";
     case "working":

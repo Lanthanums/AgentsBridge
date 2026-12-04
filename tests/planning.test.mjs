@@ -6,15 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Journal } from "../src/bridge/journal.mjs";
 import { Engine } from "../src/bridge/engine.mjs";
+import { emptyModel, hydrateSnapshot, project } from "../src/ui/model.mjs";
 import { bulkGrokExecution } from "../src/bridge/adapters/cursor.mjs";
+import { budgetProfiles, resolveBudget } from "../src/bridge/budget.mjs";
 import {
   parseCursorModels,
   resolveCursorExecution,
-} from "../src/bridge/execution-options.mjs";
+} from "../src/bridge/cursor-models.mjs";
 import {
-  budgetProfiles,
   normalizeRouting,
-  resolveBudget,
   routeTask,
 } from "../src/bridge/planning.mjs";
 
@@ -38,6 +38,9 @@ class Worker extends EventEmitter {
       this.fail = reject;
     });
   }
+  async interrupt() {
+    await this.destroy();
+  }
   async destroy() {
     this.fail?.(new Error("fixture closed"));
   }
@@ -46,14 +49,19 @@ class Worker extends EventEmitter {
 function setup(options = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "ab-planning-"));
   const journal = new Journal(cwd);
+  const adapters = new Map();
   const make = () =>
     new Engine(journal, {
-      factory: () => new Worker(),
+      factory: (agent) => {
+        const worker = new Worker();
+        adapters.set(agent, worker);
+        return worker;
+      },
       workers: () => kinds,
       ...options,
     });
   const engine = make();
-  return { cwd, journal, engine, make };
+  return { cwd, journal, engine, make, adapters };
 }
 
 test("budget creation profiles, legacy overrides and invalid limits", () => {
@@ -132,7 +140,7 @@ test("bulk Cursor defaults to a non-fast low-effort Grok option in the native ca
 
 test("auto retries are idempotent across worker changes and budget freeze; manual execution and Kimi briefing survive", async () => {
   let workers = kinds;
-  const { engine, journal, cwd } = setup({ workers: () => workers });
+  const { engine, journal, cwd, adapters } = setup({ workers: () => workers });
   try {
     const c = engine.create({
       cwd,
@@ -155,8 +163,8 @@ test("auto retries are idempotent across worker changes and budget freeze; manua
     };
     const first = engine.send(params);
     await tick();
-    const slot = engine.adapters.get(`${c.id}:kimi`);
-    assert.match(slot.adapter.prompt, /Acceptance criteria: unit-edge cube/);
+    const worker = adapters.get("kimi");
+    assert.match(worker.prompt, /Acceptance criteria: unit-edge cube/);
     assert.equal(engine.check(first.task_id).execution.model, "precise");
     const manual = engine.send({
       collab_id: c.id,
@@ -185,7 +193,7 @@ test("auto retries are idempotent across worker changes and budget freeze; manua
       /BUDGET_EXCEEDED/,
     );
     assert.equal(engine.planBudget({ collab_id: c.id }).request_rounds, 2);
-    slot.adapter.fail(new Error("fixture failure"));
+    worker.fail(new Error("fixture failure"));
     await engine.wait(first.task_id);
     engine.planBudget({
       collab_id: c.id,
@@ -199,7 +207,7 @@ test("auto retries are idempotent across worker changes and budget freeze; manua
     await tick();
     assert.equal(engine.check(retried.task_id).to, "kimi");
     assert.match(
-      engine.adapters.get(`${c.id}:kimi`).adapter.prompt,
+      adapters.get("kimi").prompt,
       /Acceptance criteria: unit-edge cube/,
     );
   } finally {
@@ -209,7 +217,7 @@ test("auto retries are idempotent across worker changes and budget freeze; manua
 });
 
 test("usage freeze drains a saturated queue and delivers callbacks with no epoch change; extension survives replay", async (t) => {
-  const { engine, journal, cwd, make } = setup({
+  const { engine, journal, cwd, make, adapters } = setup({
     maxConcurrent: 2,
     queueLimit: 40,
   });
@@ -220,6 +228,21 @@ test("usage freeze drains a saturated queue and delivers callbacks with no epoch
       goal: "Saturated dynamic budget",
       budget: { max_rounds: 25, max_tokens: 5, max_cost_usd: 1 },
     });
+    const budgetState = (round) => ({
+      limits: round.budget,
+      frozen: Object.hasOwn(round, "budget_exhausted"),
+      reason: round.budget_exhausted?.reason,
+    });
+    const assertBudgetViews = (round) => {
+      const rendered = project(emptyModel(), journal.events(0, c.id, 10000));
+      const snapshot = hydrateSnapshot({
+        collaboration: round,
+        history: journal.history({ collab_id: round.id }),
+        cursor: journal.lastSeq,
+      });
+      assert.deepEqual(budgetState(rendered.collaborations[c.id]), budgetState(round));
+      assert.deepEqual(budgetState(snapshot.collaborations[c.id]), budgetState(round));
+    };
     const root = engine.send({
       collab_id: c.id,
       to: "codex",
@@ -238,12 +261,13 @@ test("usage freeze drains a saturated queue and delivers callbacks with no epoch
       engine.send({ ...childParams, id: `batch-${index}` }),
     );
     await tick();
-    const adapter = (kind) => engine.adapters.get(`${c.id}:${kind}`).adapter;
+    const adapter = (kind) => adapters.get(kind);
     assert.match(adapter("codex").prompt, /inspect mesh_budget/);
     adapter("dsh").finish(5, 1);
     await engine.wait(children[0].task_id);
     await tick();
     assert.equal(c.budget_exhausted.reason, "usage_budget");
+    assertBudgetViews(c);
     assert.equal(
       Object.values(c.tasks).filter(
         (task) => task.message_type === "result" && task.state === "queued",
@@ -292,11 +316,13 @@ test("usage freeze drains a saturated queue and delivers callbacks with no epoch
       }).exhausted.reason,
       "round_or_hop_budget",
     );
+    assertBudgetViews(c);
     const limits = { max_rounds: 26 };
     assert.equal(
       engine.planBudget({ ...plan, budget: limits }).exhausted,
       null,
     );
+    assertBudgetViews(c);
     engine.planBudget({ ...plan, budget: limits });
     assert.equal(
       journal
@@ -307,6 +333,7 @@ test("usage freeze drains a saturated queue and delivers callbacks with no epoch
     await engine.destroy({ preserve: true });
     replay = make();
     const status = replay.planBudget({ collab_id: c.id });
+    assertBudgetViews(replay.get(c.id));
     assert.equal(status.exhausted, null);
     assert.equal(status.usage.tokens, 52);
     assert.equal(status.budget.max_rounds, 26);
@@ -332,5 +359,69 @@ test("usage freeze drains a saturated queue and delivers callbacks with no epoch
   } finally {
     await (replay || engine).destroy();
     journal.close();
+  }
+});
+
+test("retry execution selection changes only when admission accepts the request", async () => {
+  const { engine, journal, cwd, adapters } = setup();
+  try {
+    const c = engine.create({
+      cwd,
+      goal: "Keep rejected execution choices out of the collaboration",
+      budget: { max_rounds: 1 },
+      execution: { kimi: { model: "initial model" } },
+    });
+    const initial = engine.send({ collab_id: c.id, to: "kimi", body: "fixture work" });
+    await tick();
+    adapters.get("kimi").fail(new Error("fixture initial failure"));
+    assert.equal((await engine.wait(initial.task_id)).state, "failed");
+    await tick();
+
+    const request = { collab_id: c.id, task_id: initial.task_id };
+    assert.throws(
+      () => engine.retryTask({ ...request, execution: { model: "budget-blocked model" } }),
+      /BUDGET_EXCEEDED/,
+    );
+    assert.deepEqual(c.execution.kimi, { model: "initial model" });
+    engine.planBudget({ collab_id: c.id, budget: { max_rounds: 3 }, reason: "allow explicit retry" });
+    engine.record(c, "execution.selected", { model: "other model", reasoning_effort: "high" }, { agent: "kimi" });
+
+    const adjustment = { ...request, execution: { model: "accepted model" } };
+    const replacement = engine.retryTask(adjustment);
+    assert.deepEqual(engine.check(replacement.task_id).execution, adjustment.execution);
+    assert.deepEqual(c.execution.kimi, adjustment.execution);
+    const selections = () => journal.events(0, c.id).filter((event) => event.type === "execution.selected");
+    const count = selections().length;
+    assert.deepEqual(engine.retryTask(adjustment), { task_id: replacement.task_id, duplicate: true });
+    assert.throws(
+      () => engine.retryTask({ ...request, execution: { model: "conflicting model" } }),
+      /IDEMPOTENCY_CONFLICT/,
+    );
+    assert.equal(selections().length, count);
+    assert.deepEqual(c.execution.kimi, adjustment.execution);
+    const next = engine.send({ collab_id: c.id, to: "kimi", body: "uses the accepted selection" });
+    assert.deepEqual(engine.check(next.task_id).execution, adjustment.execution);
+    await tick();
+    adapters.get("kimi").finish();
+    assert.equal((await engine.wait(replacement.task_id)).state, "completed");
+    await tick();
+    adapters.get("kimi").finish();
+    assert.equal((await engine.wait(next.task_id)).state, "completed");
+    await engine.destroy({ preserve: true });
+    journal.close();
+
+    const reopened = new Journal(cwd);
+    const replay = new Engine(reopened);
+    try {
+      assert.deepEqual(replay.get(c.id).execution.kimi, adjustment.execution);
+    } finally {
+      await replay.destroy({ preserve: true });
+      reopened.close();
+    }
+  } finally {
+    if (!engine.closed) {
+      await engine.destroy();
+      journal.close();
+    }
   }
 });

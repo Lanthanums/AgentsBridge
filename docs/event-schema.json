@@ -2,7 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AgentsBridge append-only event v2",
   "type": "object",
-  "required": ["schema_version", "seq", "id", "time", "type", "project_id", "collab_id", "epoch", "task_id", "agent", "data"],
+  "required": ["schema_version", "seq", "id", "time", "type", "project_id", "collab_id", "task_id", "agent", "data"],
+  "if": {"properties": {"collab_id": {"type": "string"}}},
+  "then": {"required": ["epoch"]},
   "properties": {
     "schema_version": {"const": 2},
     "seq": {"type": "integer", "minimum": 1},

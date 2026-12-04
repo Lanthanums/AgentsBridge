@@ -87,6 +87,8 @@
   --agent-dsh: #237b69;
   --agent-kimi: #2967ab;
   --agent-cursor: #896024;
+  --agent-antigravity: #794a9e;
+  --agent-gemini: #435eb3;
   --white: #fff;
   --shadow-near: #181c3320;
   --shadow-far: #181c331e;
@@ -154,6 +156,8 @@
     --agent-dsh: #81d1bf;
     --agent-kimi: #8bbbfa;
     --agent-cursor: #dcbc90;
+    --agent-antigravity: #d5a7f6;
+    --agent-gemini: #a3bcff;
     --shadow-near: #00000032;
     --shadow-far: #00000040;
     --highlight: #ffffff10;
@@ -171,6 +175,12 @@
 }
 .agent-cursor {
   --identity: var(--agent-cursor);
+}
+.agent-antigravity {
+  --identity: var(--agent-antigravity);
+}
+.agent-gemini {
+  --identity: var(--agent-gemini);
 }
 [data-agent-state] {
   --agent-color: var(--identity, var(--neutral));

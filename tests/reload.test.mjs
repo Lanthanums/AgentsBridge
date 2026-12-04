@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, cpSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, cpSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,12 +8,11 @@ import { EventEmitter } from "node:events";
 import { Engine } from "../src/bridge/engine.mjs";
 import { Journal } from "../src/bridge/journal.mjs";
 
-test("source and packaged bridge fingerprints match regardless of directory ordering", async () => {
+test("source and packaged bridge fingerprints match and react to release metadata changes", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "ab-version-"));
-  for (const dir of ["src/bridge", "dist/bridge"]) {
-    mkdirSync(join(root, dir), { recursive: true });
-    cpSync(resolve("src/bridge"), join(root, dir), { recursive: true });
-  }
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const staged = join(root, "staged");
+  cpSync(resolve("src/bridge"), join(root, "src/bridge"), { recursive: true });
   mkdirSync(join(root, "native"), { recursive: true });
   mkdirSync(join(root, "dist/native"), { recursive: true });
   writeFileSync(
@@ -21,8 +20,27 @@ test("source and packaged bridge fingerprints match regardless of directory orde
     "export const test = 1;",
   );
   writeFileSync(join(root, "dist/native/current.json"), '{"test":1}');
+  const manifest = join(root, "package.json");
+  writeFileSync(manifest, '{"version":"2.0.0"}');
+  for (const path of ["src/bridge", "native", "dist/native", "package.json"])
+    cpSync(join(root, path), join(staged, path), { recursive: true });
   const a = await import(pathToFileURL(join(root, "src/bridge/version.mjs")));
-  const b = await import(pathToFileURL(join(root, "dist/bridge/version.mjs")));
+  const b = await import(pathToFileURL(join(staged, "src/bridge/version.mjs")));
+  const original = a.sourceVersion();
+  assert.equal(original, b.sourceVersion());
+  writeFileSync(join(root, "dist/native/window-input.json"), '{"test":1}');
+  assert.equal(a.sourceVersion(), original);
+  assert.equal(b.sourceVersion(), original);
+  writeFileSync(join(root, "dist/native/current.json"), '{"test":2}');
+  const native = a.sourceVersion();
+  assert.notEqual(native, original);
+  assert.equal(b.sourceVersion(), original);
+  cpSync(join(root, "dist/native/current.json"), join(staged, "dist/native/current.json"));
+  assert.equal(native, b.sourceVersion());
+  writeFileSync(manifest, '{"version":"2.0.1"}');
+  assert.notEqual(a.sourceVersion(), native);
+  assert.equal(b.sourceVersion(), native);
+  cpSync(manifest, join(staged, "package.json"));
   assert.equal(a.sourceVersion(), b.sourceVersion());
 });
 
@@ -40,6 +58,9 @@ test("idle reload preserves collaboration epoch and resume identity; admission f
     }
     async send() {
       return { text: "ok", session_id: this.sessionId, usage: { tokens: 1 } };
+    }
+    async interrupt() {
+      await this.destroy();
     }
     async destroy() {
       this.destroyed = true;

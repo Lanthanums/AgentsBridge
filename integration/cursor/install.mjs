@@ -1,8 +1,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { atomicWrite, bridgeScript, jsonMcpPlan, meshConfig, projectRoot } from '../shared.mjs';
+import { bridgeScript, isDirectRun, jsonMcpPlan, projectRoot } from '../shared.mjs';
 
 export const actor = 'cursor';
 export const requiredNode = process.execPath;
@@ -13,43 +12,6 @@ export function userConfigPath(home = homedir()) {
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-export function readOriginal(path) {
-  if (!existsSync(path)) return {};
-  let value;
-  try {
-    value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    throw new Error(`Invalid JSON in ${path}; no changes made.`);
-  }
-  if (!isRecord(value) || (value.mcpServers !== undefined && !isRecord(value.mcpServers))) {
-    throw new Error(`Expected an object with an object-valued mcpServers in ${path}; no changes made.`);
-  }
-  return value;
-}
-
-export function desiredMesh() {
-  const mesh = meshConfig(actor);
-  mesh.command = requiredNode;
-  mesh.args = [bridgeScript];
-  return mesh;
-}
-
-export function buildPlan(configPath) {
-  const original = readOriginal(configPath);
-  const plan = jsonMcpPlan(configPath, actor);
-  const mesh = desiredMesh();
-  plan.value.mcpServers.mesh = mesh;
-  return {
-    path: configPath,
-    mesh,
-    changed: JSON.stringify(original) !== JSON.stringify(plan.value),
-    removed_servers: plan.summary.removed_servers,
-    preserved_servers: Object.keys(plan.value.mcpServers).filter(name => name !== 'mesh'),
-    value: plan.value,
-    existed: existsSync(configPath),
-  };
 }
 
 function cursorCliVersion() {
@@ -113,13 +75,7 @@ Usage:
 Default target: %USERPROFILE%\\.cursor\\mcp.json
 `;
 
-function isDirectRun() {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  return resolve(entry).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
-}
-
-function main() {
+async function main() {
   try {
     const args = parseArgs(process.argv);
     if (args.help) {
@@ -129,16 +85,16 @@ function main() {
     if (!existsSync(requiredNode)) throw new Error(`Required Node executable not found: ${requiredNode}`);
     if (!existsSync(bridgeScript)) throw new Error(`AgentsBridge MCP entrypoint not found: ${bridgeScript}`);
 
-    const plan = buildPlan(args.configPath);
+    const plan = jsonMcpPlan(args.configPath, actor, requiredNode);
     const summary = {
       mode: args.install ? 'install' : 'dry-run',
       result: plan.changed ? (args.install ? 'installed' : 'would_install') : 'unchanged',
       config_path: plan.path,
       config_exists: plan.existed,
       changed: plan.changed,
-      mesh: plan.mesh,
-      removed_servers: plan.removed_servers,
-      preserved_servers: plan.preserved_servers,
+      mesh: plan.summary.mesh,
+      removed_servers: plan.summary.removed_servers,
+      preserved_servers: plan.summary.preserved_servers,
       backup: null,
       would_backup: plan.changed && plan.existed,
       cli_version: cursorCliVersion(),
@@ -146,7 +102,7 @@ function main() {
       project_mcp: projectMcpSummary(),
     };
     if (args.install && plan.changed) {
-      summary.backup = atomicWrite(plan.path, `${JSON.stringify(plan.value, null, 2)}\n`, actor).backup;
+      summary.backup = (await plan.publish()).backup;
       summary.config_exists = true;
     }
     console.log(JSON.stringify(summary, null, 2));
@@ -156,4 +112,4 @@ function main() {
   }
 }
 
-if (isDirectRun()) main();
+if (isDirectRun(import.meta)) void main();

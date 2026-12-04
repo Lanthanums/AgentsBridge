@@ -1,5 +1,6 @@
 node_modules/
 dist/
+/assets/.cli-capabilities.pending
 vendor/
 private/
 release/

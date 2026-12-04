@@ -1,10 +1,9 @@
-import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { home, node, bridgeScript, atomicWrite } from "../shared.mjs";
+import { home, node, bridgeScript, configSnapshot, isDirectRun } from "../shared.mjs";
 import { sourceVersion } from "../../src/bridge/version.mjs";
 export function plan(file = join(home, ".codex/config.toml")) {
-  const old = existsSync(file) ? readFileSync(file, "utf8") : "";
+  const source = configSnapshot(file, { allowMissing: true });
+  const old = source.text;
   const removed = new Set();
   let skip = false;
   const kept = [];
@@ -26,6 +25,9 @@ export function plan(file = join(home, ".codex/config.toml")) {
     file,
     old,
     value,
+    publish() {
+      return source.publish(value, "codex");
+    },
     summary: {
       path: file,
       actor: "codex",
@@ -36,10 +38,20 @@ export function plan(file = join(home, ".codex/config.toml")) {
     },
   };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const result = plan();
+async function main() {
+  const p = plan();
   const install = process.argv.includes("--install");
-  if (install && result.old !== result.value)
-    result.summary.write = atomicWrite(result.file, result.value, "codex");
-  console.log(JSON.stringify({ mode: install ? "install" : "dry-run", ...result.summary }, null, 2));
+  if (install && p.old !== p.value)
+    p.summary.write = await p.publish();
+  console.log(JSON.stringify({
+    mode: install ? "install" : "dry-run",
+    ...p.summary,
+  }, null, 2));
+}
+
+if (isDirectRun(import.meta)) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

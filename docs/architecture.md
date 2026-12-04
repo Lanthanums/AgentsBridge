@@ -1,4 +1,6 @@
-# AgentsBridge 架构
+# AgentsBridge v3.0
+
+使用 `npm run check:architecture -- --graph` 可查看模块依赖图。
 
 Windows 本地应用。CLI 是执行者，mesh 是唯一事实来源；Electron 只订阅事件并发送控制请求。
 没有 Grix 服务、平台 scope、Inter-agent 协议、ConPTY 或交互式 TUI 驱动。
@@ -34,7 +36,7 @@ JSONL 追加成功并 fsync 后才发布。大内容进入 SHA-256 命名的 blo
 
 日志追加处理短写；写入或 fsync 失败后拒绝继续追加，避免在残缺尾部拼接新记录。重启恢复使用实际 UTF-8 字节偏移；完整但缺少换行的尾记录补充分隔符，语法完整而序号错误的记录报错保留证据。CLI 单行限制按 UTF-8 字节计，覆盖带换行、未带换行和多字节文本；协议错误不能被 JSONL adapter 当作成功。每轮独立重置硬超时标记、原生用量和命令缓存。
 
-`GET /events?after=N` 使用 Authorization header，首次读历史后接实时尾流。连接失败不会阻塞 CLI 或丢盘上记录。可直接用命令行订阅，还可以把 events.jsonl 作为 UI 回放输入。bridge 重启重放事实；未结算任务改成 needs_work，不盲目重放文件操作。
+`GET /events?after=N` 使用 Authorization header，首次读历史后接实时尾流。共享客户端等待响应头最多五秒。服务端每隔十五秒尝试发送心跳，客户端在等待下一批数据四十五秒后取消停滞的订阅。处理已收到的事件期间暂停读等待计时。桌面沿用现有重连节奏，并保留已落盘历史。可直接用命令行订阅，还可以把 events.jsonl 作为 UI 回放输入。bridge 重启重放事实；未结算任务改成 needs_work，不盲目重放文件操作。
 
 任意 native 事件重置静默计时。无事件但进程尚存，默认 10 秒进入“思考中”（推断）；历史不足时 60 秒进入疑似卡死。只取 ≥quietMs 的真实静默间隔，至少积累 5 个样本后参考该 agent 的历史 P95，避免 token 毫秒间隔引发误报。只标记，不杀进程。独立的每 agent 硬上限才会触发进程树终止，并使用已知 session 自动恢复重试一次；无法验证身份则立即失败。首事件和间隔样本随日志持久化。
 
@@ -42,11 +44,11 @@ JSONL 追加成功并 fsync 后才发布。大内容进入 SHA-256 命名的 blo
 
 本地 shutdown 必须显式 preserve=true（空闲保留更新）或 cancel=true（明确关闭并取消）；未声明模式的旧 client 请求会被 SHUTDOWN_MODE_REQUIRED 拒绝。此服务端防护避免已加载旧 MCP 代码的客户端绕过新更新语义。旧客户端需要重新连接，不能靠磁盘源码更新假定其内存代码也已更新。
 
-`config.json` 位于数据目录，可配置 `maxConcurrent`, `queueLimit`, `queueTimeoutMs`, `quietMs`, `hardMs: {codex,dsh,kimi,cursor}`；修改后需重启 bridge。硬上限默认 Codex/Kimi 15 分钟，DSH/Cursor 10 分钟。没有单一 max_wait_time。
+`config.json` 位于数据目录，可配置 `maxConcurrent`、`queueLimit`、`queueTimeoutMs`、`quietMs` 和按 agent 设置的 `hardMs`。修改后需重启 bridge。Codex、Kimi 和 Antigravity 默认 15 分钟，DSH 和 Cursor 默认 10 分钟。
 
 ## UI 生命周期与依赖
 
-派工先落盘，再 ensure_ui_running。具名管道探测当前数据目录的 UI 单实例；detached + showInactive 启动，不恢复用户已最小化的窗口。主动关闭写 ui.closed，同一合作不再自动弹出；新合作可以拉起。停止、验收与文件打开使用 preload 白名单，renderer 没有 Node 或 token。
+派工先落盘，再 ensure_ui_running。启动诊断归当前合作和 epoch；合作停止、服务关闭或事件日志不可写时由 daemon 本地审计保存。具名管道探测当前数据目录的 UI 单实例；detached + showInactive 启动，不恢复用户已最小化的窗口。主动关闭写 ui.closed，同一合作不再自动弹出；新合作可以拉起。停止、验收与文件打开使用 preload 白名单，renderer 没有 Node 或 token。
 
 MCP 优先接收每合作的 scoped token。Cursor SDK 会过滤自定义继承环境变量，因而还支持桥内的 Windows 进程祖先绑定：实际 MCP 父进程必须属于当前 Job host、agent 与 epoch 一致，随后立即换成受限 token。已关闭 host 的记录作为屏障保留，不允许退回非托管权限。此机制由真实子进程离线测试覆盖，MCP 不负责 UI 拉起。
 
@@ -72,5 +74,7 @@ bridge 仅还原在途任务及中断的自动验收；其他合作按需还原�
 合作发起者通过 `mesh_models` 或创建/追加任务表单读取 CLI 实际选项，设置各 agent 的 `execution`。Codex 使用 app-server `model/list` 与 `turn/start.model/effort`；DSH/Kimi 使用 `session/set_config_option`，先切模型，再核对新模型提供的强度选项并验证回读；Cursor 将模型族与强度映射到 `--list-models` 实际列出的 `--model` 变体，不再固定为某个 Grok 型号。目录缓存最多 32 项、有效期五分钟。查询不运行模型推理；所有原生子进程均受 Job Object 容器和超时约束。
 
 模型/强度只在串行任务边界变更。配置失败保留原错误，不能静默选取另一个模型或强度。`execution.configured.verification` 区分 ACP 回读、Codex 原生参数与 Cursor CLI 参数；不依据模型自述认定云端实际路由。
+
+Codex 后续轮次沿用原生会话已接受的模型。只选思考强度时，桥按该型号核验组合。新建或恢复的原生回执没有提供型号时，桥显式发送目录中参与核验的默认型号。已知型号若缺少目录条目，须显式选择受支持的型号才能应用新的强度。
 
 SQLite API 参考：[Node.js 文档](https://nodejs.org/api/sqlite.html)。实际运行环境已验证支持所用的 `DatabaseSync` 接口，无新增 npm 运行时依赖。

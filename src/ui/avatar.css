@@ -234,9 +234,92 @@
 }
 :is([data-agent="codex"], [data-agent="dsh"])[data-avatar-effect="wake"]
   .avatar-agent-hop,
-[data-agent="dsh"][data-avatar-effect="delivery"] .avatar-agent-hop {
+[data-agent="dsh"][data-avatar-effect="delivery"] .avatar-agent-hop,
+:is(
+    [data-agent="gemini"],
+    [data-agent="antigravity"]
+  )[data-avatar-effect="wake"]
+  .avatar-agent-hop {
   animation: avatar-agent-hop calc(var(--avatar-event) / var(--avatar-rate, 1))
     var(--ease-enter) calc(var(--avatar-age) / var(--avatar-rate, 1)) both;
+}
+.avatar-google-body,
+.avatar-google-light {
+  transform-box: view-box;
+  transform-origin: center;
+}
+[data-agent="gemini"]:is([data-avatar-loop="quiet"], [data-avatar-loop="think"])
+  .avatar-google-body {
+  animation: avatar-star-focus
+    calc(var(--avatar-period) / var(--avatar-rate, 1)) ease-in-out
+    var(--avatar-delay) infinite;
+}
+[data-agent="gemini"]:is([data-avatar-loop="work"], [data-avatar-loop="tool"])
+  .avatar-google-light {
+  animation: avatar-star-glow calc(var(--avatar-period) / var(--avatar-rate, 1))
+    ease-in-out var(--avatar-delay) infinite;
+}
+[data-agent="antigravity"]:is(
+    [data-avatar-loop="quiet"],
+    [data-avatar-loop="think"],
+    [data-avatar-loop="work"],
+    [data-avatar-loop="tool"]
+  )
+  .avatar-google-light {
+  animation: avatar-orbit calc(var(--avatar-period) / var(--avatar-rate, 1))
+    ease-in-out var(--avatar-delay) infinite;
+}
+[data-agent="antigravity"][data-avatar-loop="work"] .avatar-google-body {
+  animation: avatar-lift calc(var(--avatar-period) / var(--avatar-rate, 1))
+    ease-in-out var(--avatar-delay) infinite;
+}
+@keyframes avatar-star-focus {
+  0%,
+  100% {
+    transform: rotate(-9deg) scale(0.86);
+  }
+  50% {
+    transform: rotate(9deg) scale(1);
+  }
+}
+@keyframes avatar-star-glow {
+  0%,
+  100% {
+    transform: scale(0.6);
+    opacity: 0.58;
+  }
+  45% {
+    transform: scale(1.6);
+    opacity: 0.9;
+  }
+  75% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+@keyframes avatar-orbit {
+  0%,
+  100% {
+    transform: translateX(-12px) translateY(-2px) scale(0.8);
+  }
+  25% {
+    transform: translateX(0) translateY(2px) scale(1);
+  }
+  50% {
+    transform: translateX(12px) translateY(-2px) scale(0.8);
+  }
+  75% {
+    transform: translateX(0) translateY(-4px) scale(0.55);
+  }
+}
+@keyframes avatar-lift {
+  0%,
+  100% {
+    transform: translateY(1px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
 }
 .avatar-crystal-facet {
   opacity: 0;

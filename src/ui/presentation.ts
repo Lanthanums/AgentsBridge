@@ -24,6 +24,10 @@ export function clockLabel(seconds: number) {
     .join(":");
 }
 
+export function fileName(path = "") {
+  return path.split(/[\\/]/).pop();
+}
+
 export function fileKind(path = "") {
   const ext = path.split(".").at(-1)?.toLowerCase() || "";
   if (/^(png|jpe?g|webp|gif|svg|mp4|mov)$/.test(ext)) return "media";

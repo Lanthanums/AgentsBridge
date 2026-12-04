@@ -1,12 +1,20 @@
 const margin = 20;
+export const noteSize = Object.freeze({ width: 520, height: 500 });
+export const floaterSize = Object.freeze({ width: 320, height: 64 });
+export const dragThreshold = 6;
+export const noteWindowLimits = Object.freeze({
+  minimum: Object.freeze([420, 480]),
+  maximum: Object.freeze([4000, 3000]),
+});
 
 export function clampBounds(bounds, areas, primary, floating = false) {
+  const size = floating ? floaterSize : noteSize;
   let width = Math.min(
-    Math.max(bounds.width || (floating ? 320 : 520), floating ? 280 : 420),
+    Math.max(bounds.width || size.width, floating ? 280 : noteWindowLimits.minimum[0]),
     primary.width,
   );
   let height = Math.min(
-    Math.max(bounds.height || (floating ? 64 : 500), floating ? 56 : 480),
+    Math.max(bounds.height || size.height, floating ? 56 : noteWindowLimits.minimum[1]),
     primary.height,
   );
   let x =
@@ -54,6 +62,15 @@ export function dockBounds(bounds, area, preview = false) {
     width,
     height: dockMetrics.size,
   };
+}
+
+export function resolveDockDisplay(screen, bounds, displayId) {
+  // A collapsed ball straddles the work-area edge. Its visible half is on the left.
+  return (displayId !== -1 && screen.getAllDisplays().find((display) => display.id === displayId)) ||
+    screen.getDisplayNearestPoint({
+      x: bounds.x,
+      y: Math.round(bounds.y + bounds.height / 2),
+    });
 }
 
 // Native clipping excludes DWM's rectangular resize/shadow pixels in compact modes.

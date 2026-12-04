@@ -1,43 +1,92 @@
-import { discover } from "./discover.mjs";
+import { addAbortListener } from "node:events";
+import { cliWorkingDirectory, discover } from "./discover.mjs";
+import { readUntilAborted } from "./abortable-read.mjs";
 import { Rpc, launch, killTree } from "./process.mjs";
-const cache = new Map();
+import {
+  acpArgs,
+  createAcpConfiguration,
+  initializeAcp,
+} from "./adapters/acp-profile.mjs";
+import { readCodexModels } from "./adapters/codex-models.mjs";
+import { parseCursorModels } from "./cursor-models.mjs";
+import { workerKinds } from "./agents.mjs";
+import { readAppManifest } from "./version.mjs";
+import { cliInstallationRevision } from "./probed.mjs";
 export class CatalogGate {
+  #closed;
+
   constructor(limit = 2, queueLimit = 8, timeout = 30000) {
     Object.assign(this, { limit, queueLimit, timeout });
     this.active = 0;
     this.queue = [];
   }
-  async acquire() {
+  async acquire(signal) {
+    signal?.throwIfAborted();
+    if (this.#closed) throw this.#closed;
     if (this.active < this.limit) this.active++;
     else {
       if (this.queue.length >= this.queueLimit)
         throw new Error("MODEL_CATALOG_BUSY");
-      await new Promise((resolve, reject) => {
-        const entry = { resolve, timer: null };
-        entry.timer = setTimeout(() => {
-          this.queue = this.queue.filter((x) => x !== entry);
-          reject(new Error("MODEL_CATALOG_QUEUE_TIMEOUT"));
-        }, this.timeout);
-        this.queue.push(entry);
-      });
+      const { promise, resolve, reject } = Promise.withResolvers();
+      const entry = {
+        resolve,
+        cancel: (error) => {
+          const index = this.queue.indexOf(entry);
+          if (index === -1) return;
+          this.queue.splice(index, 1);
+          reject(error);
+        },
+      };
+      this.queue.push(entry);
+      const timer = setTimeout(
+        () => entry.cancel(new Error("MODEL_CATALOG_QUEUE_TIMEOUT")),
+        this.timeout,
+      );
+      const listener = signal && addAbortListener(signal, () => entry.cancel(signal.reason));
+      try {
+        await promise;
+      } finally {
+        clearTimeout(timer);
+        listener?.[Symbol.dispose]();
+      }
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
       const next = this.queue.shift();
-      if (next) {
-        clearTimeout(next.timer);
-        next.resolve();
-      } else this.active--;
+      if (next) next.resolve();
+      else this.active--;
     };
   }
+
+  close(reason) {
+    this.#closed = reason;
+    for (const entry of [...this.queue]) entry.cancel(reason);
+  }
 }
-const catalogGate = new CatalogGate();
-async function cursorCatalog(spec, cwd) {
-  let child, timer;
+
+async function runProbe({ signal, recordCleanupFailure }, read, dispose) {
   try {
-    return await new Promise((resolve, reject) => {
+    return await readUntilAborted(signal, read);
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    try {
+      await dispose();
+    } catch (error) {
+      recordCleanupFailure(error, dispose);
+      throw error;
+    }
+  }
+}
+
+async function cursorCatalog(spec, cwd, probe) {
+  let child, timer;
+  const stdout = await runProbe(
+    probe,
+    () => new Promise((resolve, reject) => {
       const lines = [];
       let bytes = 0,
         diagnostic = "";
@@ -63,233 +112,243 @@ async function cursorCatalog(spec, cwd) {
         () => reject(new Error("MODEL_CATALOG_TIMEOUT")),
         20000,
       );
-    });
-  } finally {
-    clearTimeout(timer);
-    await killTree(child);
-  }
-}
-export const workerKinds = ["codex", "dsh", "kimi", "cursor"];
-export function normalizeExecution(value = {}) {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("INVALID_EXECUTION_OPTIONS");
-  const result = {};
-  for (const [key, v] of Object.entries(value)) {
-    if (
-      !["model", "reasoning_effort"].includes(key) ||
-      typeof v !== "string" ||
-      !v.trim() ||
-      v.length > 512 ||
-      /[\r\n\0]/.test(v)
-    )
-      throw new Error(`INVALID_EXECUTION_OPTION: ${key}`);
-    result[key] = v;
-  }
-  return result;
-}
-export function flattenOptions(options = []) {
-  return options.flatMap((o) => (o.options ? flattenOptions(o.options) : [o]));
-}
-export function acpOptions(configOptions = []) {
+    }),
+    () => {
+      clearTimeout(timer);
+      return killTree(child);
+    },
+  );
   return {
-    model: configOptions.find(
-      (o) => o.id === "model" || o.category === "model",
-    ),
-    effort: configOptions.find(
-      (o) =>
-        ["reasoning_effort", "thinking"].includes(o.id) ||
-        o.category === "thought_level",
-    ),
+    agent: "cursor",
+    models: parseCursorModels(stdout),
+    source: "CLI --list-models",
   };
 }
-export async function configureAcp(rpc, sessionId, initial, execution) {
-  let configOptions = initial || [];
-  for (const key of ["model", "reasoning_effort"]) {
-    const value = execution[key];
-    if (!value) continue;
-    const option =
-      acpOptions(configOptions)[key === "model" ? "model" : "effort"];
-    if (
-      !option ||
-      !flattenOptions(option.options).some((o) => o.value === value)
-    )
-      throw new Error(`UNSUPPORTED_EXECUTION_OPTION: ${key}=${value}`);
-    const result = await rpc.request(
-      "session/set_config_option",
-      { sessionId, configId: option.id, value },
-      15000,
-    );
-    if (!Array.isArray(result.configOptions))
-      throw new Error(`EXECUTION_UNCONFIRMED: ${key}`);
-    configOptions = result.configOptions;
-    if (
-      acpOptions(configOptions)[key === "model" ? "model" : "effort"]
-        ?.currentValue !== value
-    )
-      throw new Error(`EXECUTION_MISMATCH: ${key}`);
-  }
-  return configOptions;
-}
-export function parseCursorModels(text) {
-  const models = [];
-  for (const line of text.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/)) {
-    const match = line.match(/^([a-zA-Z0-9][\w.\-]*)\s+-\s+(.+)$/);
-    if (!match) continue;
-    const [, id, label] = match,
-      variant = id.match(
-        /-(none|minimal|low|medium|high|xhigh|extra-high|max|ultra)(-fast)?$/,
-      );
-    const family = variant
-      ? id.slice(0, variant.index) + (variant[2] || "")
-      : id;
-    let model = models.find((m) => m.id === family);
-    if (!model) {
-      model = { id: family, label: family, variants: {}, efforts: [] };
-      models.push(model);
-    }
-    if (variant) {
-      const effort = variant[1] === "extra-high" ? "xhigh" : variant[1];
-      model.variants[effort] = id;
-      model.efforts.push(effort);
-    } else {
-      model.native_id = id;
-      model.label = label;
-    }
-  }
-  return models;
-}
-export async function modelOptions({
-  to,
-  cwd,
-  model,
-  refresh = false,
-  specs = discover(),
-} = {}) {
-  if (!workerKinds.includes(to)) throw new Error("UNKNOWN_AGENT");
-  const spec = specs[to];
-  if (!spec?.available) throw new Error(`CLI_NOT_INSTALLED: ${to}`);
-  const key = JSON.stringify([to, spec.command, spec.args, cwd, model]);
-  if (!refresh && cache.get(key)?.expires > Date.now())
-    return cache.get(key).value;
-  const release = await catalogGate.acquire();
-  let value, rpc;
-  try {
-    if (to === "cursor") {
-      const stdout = await cursorCatalog(spec, cwd);
-      value = {
-        agent: to,
-        models: parseCursorModels(stdout),
-        source: "CLI --list-models",
-      };
-    } else {
-      rpc = new Rpc(
-        spec,
-        to === "codex"
-          ? ["app-server", "--stdio"]
-          : to === "dsh"
-            ? ["--profile", "acp"]
-            : ["--auto", "acp"],
-        { cwd },
-      );
-      await rpc.request(
-        "initialize",
-        to === "codex"
-          ? {
-              clientInfo: { name: "agentsbridge-options", version: "1.0.0" },
-              capabilities: { experimentalApi: true },
-            }
-          : {
-              protocolVersion: 1,
-              clientCapabilities: {},
-              clientInfo: { name: "agentsbridge-options", version: "1.0.0" },
-            },
-        20000,
-      );
-      if (to === "codex") {
-        await rpc.notify("initialized");
-        let data = [],
-          cursor;
-        do {
-          const page = await rpc.request("model/list", {
-            limit: 100,
-            includeHidden: false,
-            ...(cursor ? { cursor } : {}),
-          });
-          data.push(...page.data);
-          cursor = page.nextCursor;
-        } while (cursor);
-        value = {
-          agent: to,
-          models: data.map((m) => ({
-            id: m.model,
-            label: m.displayName,
-            efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
-            default_effort: m.defaultReasoningEffort,
-            is_default: m.isDefault,
-          })),
-          source: "Codex model/list",
-        };
-      } else {
-        const session = await rpc.request(
-          "session/new",
-          { cwd, mcpServers: [] },
-          20000,
-        );
-        const config = model
-          ? await configureAcp(rpc, session.sessionId, session.configOptions, {
-              model,
-            })
-          : session.configOptions;
-        const options = acpOptions(config);
-        value = {
-          agent: to,
-          models: flattenOptions(options.model?.options).map((m) => ({
-            id: m.value,
-            label: m.name,
-          })),
-          current_model: options.model?.currentValue,
-          efforts: flattenOptions(options.effort?.options).map((e) => ({
-            id: e.value,
-            label: e.name,
-          })),
-          current_effort: options.effort?.currentValue,
-          source: "ACP configOptions",
-        };
+export function createModelCatalog() {
+  const cache = new Map();
+  const inFlight = new Map();
+  const unconfirmed = new Map();
+  const gate = new CatalogGate();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  let closing;
+
+  async function query(
+    { to, cwd, model, refresh = false, specs } = {},
+    { signal: caller, onCleanupFailure } = {},
+  ) {
+    signal.throwIfAborted();
+    caller?.throwIfAborted();
+    if (!workerKinds.includes(to)) throw new Error("UNKNOWN_AGENT");
+    const workspace = cliWorkingDirectory(cwd);
+    const pinned = specs != null;
+    const pinnedSpec = specs?.[to];
+    const resolveSource = () => {
+      const spec = pinned ? pinnedSpec : discover({ cwd: workspace })[to];
+      if (!spec?.available) return;
+      const request = catalogRequest(to, spec, workspace, model);
+      const key = JSON.stringify([to, spec.command, spec.args, workspace, request.model]);
+      return { spec, request, key };
+    };
+    let entry, key;
+    // Keep one probe and its cleanup per query key, even across CLI updates.
+    for (;;) {
+      signal.throwIfAborted();
+      caller?.throwIfAborted();
+      const current = resolveSource();
+      if (!current) throw new Error(`CLI_NOT_INSTALLED: ${to}`);
+      const { spec, request } = current;
+      key = current.key;
+      const readRevision = () => cliInstallationRevision(spec, workspace);
+      const revision = readRevision();
+      const cached = cache.get(key);
+      if (!refresh && revision !== null && cached?.revision === revision && cached.expires > Date.now())
+        return cached.value;
+      const pending = inFlight.get(key);
+      const failed = unconfirmed.get(key);
+      if (!pending && !failed) {
+        entry = startProbe(key, revision, () => {
+          if (revision !== null && revision !== readRevision())
+            throw new Error(`CLI_CHANGED_DURING_PROBE: ${to}`);
+        }, request.read);
+        break;
+      }
+      if (pending && revision !== null && pending.revision === revision && !pending.controller.signal.aborted) {
+        entry = pending;
+        break;
+      }
+      const settle = () => pending ? pending.result.catch(() => {}) : failed.retry();
+      try {
+        if (caller) await readUntilAborted(caller, settle);
+        else await settle();
+      } catch (error) {
+        caller?.throwIfAborted();
+        if (failed) onCleanupFailure?.(failed);
+        throw error;
+      }
+      caller?.throwIfAborted();
+      if (pending?.cleanupFailure) {
+        onCleanupFailure?.(pending.cleanupFailure);
+        throw pending.cleanupFailure.error;
       }
     }
-    for (const [entry, item] of cache)
-      if (item.expires <= Date.now()) cache.delete(entry);
-    while (cache.size >= 32) cache.delete(cache.keys().next().value);
-    cache.set(key, { value, expires: Date.now() + 300000 });
-    return value;
-  } finally {
+
+    entry.readers++;
     try {
-      await rpc?.destroy();
+      const value = await (caller
+        ? readUntilAborted(caller, () => entry.result)
+        : entry.result);
+      // Selectors can move even though the process and its installation have not.
+      if (!pinned && resolveSource()?.key !== key)
+        throw new Error(`CLI_CHANGED_DURING_PROBE: ${to}`);
+      return value;
     } finally {
-      release();
+      entry.readers--;
+      const cancelingProbe = entry.readers === 0 && caller?.aborted && inFlight.get(key) === entry;
+      if (cancelingProbe) {
+        entry.controller.abort(caller.reason);
+        await entry.result.catch(() => {});
+      }
+      if (entry.cleanupFailure) {
+        onCleanupFailure?.(entry.cleanupFailure);
+        if (cancelingProbe) throw entry.cleanupFailure.error;
+      }
     }
   }
-}
-export function resolveCursorExecution(models, execution) {
-  const model = models.find(
-    (m) =>
-      m.id === execution.model ||
-      m.native_id === execution.model ||
-      Object.values(m.variants).includes(execution.model),
-  );
-  if (!model) throw new Error(`UNSUPPORTED_MODEL: ${execution.model}`);
-  if (execution.reasoning_effort) {
-    const id = model.variants[execution.reasoning_effort];
-    if (!id)
-      throw new Error(
-        `UNSUPPORTED_REASONING_EFFORT: ${execution.reasoning_effort}`,
-      );
-    return id;
+
+  function startProbe(key, revision, assertCurrent, read) {
+    const controller = new AbortController();
+    const entry = { controller, readers: 0, revision };
+    const probeSignal = AbortSignal.any([signal, controller.signal]);
+    async function readProbe() {
+      const release = await gate.acquire(probeSignal);
+      try {
+        probeSignal.throwIfAborted();
+        assertCurrent();
+        return await read({
+          signal: probeSignal,
+          recordCleanupFailure(error, dispose) {
+            const cleanup = recoverableCleanup(error, async () => {
+              await dispose();
+              unconfirmed.delete(key);
+              release();
+            });
+            entry.cleanupFailure = cleanup;
+            unconfirmed.set(key, cleanup);
+          },
+        });
+      } finally {
+        if (!entry.cleanupFailure) release();
+      }
+    }
+    entry.result = readProbe()
+      .then((value) => {
+        probeSignal.throwIfAborted();
+        assertCurrent();
+        if (revision === null) return value;
+        const now = Date.now();
+        for (const [entry, item] of cache)
+          if (item.expires <= now) cache.delete(entry);
+        while (cache.size >= 32) cache.delete(cache.keys().next().value);
+        cache.set(key, { revision, value, expires: now + 300000 });
+        return value;
+      })
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, entry);
+    return entry;
   }
-  if (Object.values(model.variants).includes(execution.model))
-    return execution.model;
-  if (model.native_id) return model.native_id;
-  throw new Error(
-    "REASONING_EFFORT_REQUIRED: choose an available effort for this model",
+
+  function close(reason = new Error("MODEL_CATALOG_CLOSED")) {
+    if (closing) return closing;
+    lifetime.abort(reason);
+    gate.close(reason);
+    cache.clear();
+    const pending = [...inFlight.values()];
+    closing = Promise.allSettled(pending.map(({ result }) => result)).then(async () => {
+      const cleanups = [...unconfirmed.values()];
+      const retried = await Promise.allSettled(cleanups.map(({ retry }) => retry()));
+      const failedProbe = pending.find(({ cleanupFailure }) => cleanupFailure);
+      if (failedProbe) throw failedProbe.cleanupFailure.error;
+      const failedRetry = retried.find(({ status }) => status === "rejected");
+      if (failedRetry) throw failedRetry.reason;
+    });
+    return closing;
+  }
+
+  return { query, close };
+}
+
+function recoverableCleanup(error, dispose) {
+  let retry;
+  return {
+    error,
+    retry() {
+      return retry ??= Promise.resolve().then(dispose).catch((error) => {
+        retry = undefined;
+        throw error;
+      });
+    },
+  };
+}
+
+function catalogRequest(to, spec, cwd, model) {
+  if (to === "cursor") return { read: (probe) => cursorCatalog(spec, cwd, probe) };
+  const codex = to === "codex";
+  const selectedModel = codex ? undefined : model || undefined;
+  return {
+    model: selectedModel,
+    read(probe) {
+      const rpc = new Rpc(spec, codex ? ["app-server", "--stdio"] : acpArgs(to), { cwd });
+      return runProbe(
+        probe,
+        (signal) => codex
+          ? codexCatalog(rpc, signal)
+          : acpCatalog(rpc, to, cwd, selectedModel, signal),
+        () => rpc.destroy(),
+      );
+    },
+  };
+}
+
+async function codexCatalog(rpc, signal) {
+  await rpc.request(
+    "initialize",
+    {
+      clientInfo: {
+        name: "agentsbridge-options",
+        version: readAppManifest().version,
+      },
+      capabilities: { experimentalApi: true },
+    },
+    20000,
   );
+  signal.throwIfAborted();
+  await rpc.notify("initialized");
+  const data = await readCodexModels(rpc, signal);
+  return {
+    agent: "codex",
+    models: data.map((m) => ({
+      id: m.model,
+      label: m.displayName,
+      efforts: m.supportedReasoningEfforts.map((e) => e.reasoningEffort),
+      default_effort: m.defaultReasoningEffort,
+      is_default: m.isDefault,
+    })),
+    source: "Codex model/list",
+  };
+}
+
+async function acpCatalog(rpc, to, cwd, model, signal) {
+  await initializeAcp(rpc, to, "agentsbridge-options", 20000);
+  signal.throwIfAborted();
+  const configuration = createAcpConfiguration(rpc, to);
+  rpc.on("message", configuration.observe);
+  try {
+    await configuration.open("session/new", { cwd, mcpServers: [] }, 20000);
+    signal.throwIfAborted();
+    if (model) await configuration.apply({ model });
+    return { agent: to, ...configuration.catalog() };
+  } finally {
+    rpc.off("message", configuration.observe);
+  }
 }

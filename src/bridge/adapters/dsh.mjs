@@ -1,4 +1,4 @@
-import { AcpAdapter } from "./base.mjs";
+import { AcpAdapter } from "./acp.mjs";
 export class DshAdapter extends AcpAdapter {
   constructor(spec) {
     super("dsh", spec, {
