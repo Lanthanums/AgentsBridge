@@ -37,7 +37,7 @@ const browserDomain = new Set([
   "src/bridge/task-events.mjs",
   "src/bridge/usage-events.mjs",
 ]);
-const browserPackages = new Set(["react", "react-dom/client", "react/jsx-runtime"]);
+const browserPackages = new Set(["react", "react-dom/client", "react/jsx-runtime", "reicon-react", "@fontsource-variable/geist"]);
 const desktopContracts = new Set([
   "src/desktop/request-contract.mjs",
   "src/desktop/event-updates.mjs",

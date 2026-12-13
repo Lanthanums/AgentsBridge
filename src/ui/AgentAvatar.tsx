@@ -1,5 +1,6 @@
 import React, { useRef } from "react";
 import { names } from "./model.mjs";
+import { Icon } from "./Icon";
 import { avatarEffects, avatarStates } from "./avatar-state.mjs";
 import { avatarArt, Wrench } from "./avatar-art";
 
@@ -176,7 +177,9 @@ export function AgentAvatar({
         />
       ) : (
         <span className="avatar-fallback" aria-hidden="true">
-          {agent === "user" ? "人" : agent === "bridge" ? "桥" : name[0]}
+          {agent === "user" || agent === "bridge" ? (
+            <Icon name={agent === "user" ? "user" : "brand"} />
+          ) : name[0]}
         </span>
       )}
       <span className="avatar-badges" aria-hidden="true">

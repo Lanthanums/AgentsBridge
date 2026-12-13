@@ -57,11 +57,6 @@ const [preloadMetadata] = Object.values(preload.metafile.outputs);
 const unsupported = preloadMetadata.imports.find(({ path }) => path !== "electron");
 if (unsupported) throw new Error(`Sandboxed desktop preload cannot load ${unsupported.path}`);
 
-const copiedUIFiles = [
-  "fonts/OFL-Inter.txt",
-  "fonts/OFL-JetBrainsMono.txt",
-  "index.html",
-];
 const native = buildNative(projectRoot);
 const populate = {
   [desktopBundle.output]: (next) => {
@@ -77,8 +72,12 @@ const populate = {
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, file.contents);
     }
-    for (const file of copiedUIFiles)
-      copyFileSync(join(projectRoot, "src/ui", file), join(next, file));
+    copyFileSync(join(projectRoot, "src/ui/index.html"), join(next, "index.html"));
+    copyFileSync(
+      new URL("./LICENSE", import.meta.resolve("@fontsource-variable/geist")),
+      join(next, "fonts/OFL-Geist.txt"),
+    );
+    copyFileSync(join(projectRoot, "src/ui/LICENSE-Reicon.txt"), join(next, "LICENSE-Reicon.txt"));
   },
 };
 const output = Object.fromEntries(bundledDirectories.map((directory) => [

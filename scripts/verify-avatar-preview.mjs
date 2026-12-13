@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
+import { avatarAgents } from "../src/ui/avatar-state.mjs";
 
 const phase = Number(process.argv[2] || 3);
 const stage = resolve("outputs/avatar-preview");
@@ -176,7 +177,7 @@ try {
     );
     await selectState("missing");
     const cliBadges = page.locator('[data-glyph="missing-cli"]');
-    assert.equal(await cliBadges.count(), 12);
+    assert.equal(await cliBadges.count(), avatarAgents.length * 3);
     const badgeLayouts = await cliBadges.evaluateAll((badges) =>
       badges.map((badge) => {
         const label = badge.querySelector("text");

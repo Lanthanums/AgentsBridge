@@ -29,6 +29,7 @@ try {
     "48px",
   );
   await page.getByRole("button", { name: "设置" }).click();
+  await page.getByRole("button", {name: "显示", exact: true}).click();
   const threshold = page.getByRole("spinbutton", {
     name: "思考较久阈值（秒）",
   });
@@ -147,12 +148,17 @@ try {
     0,
   );
   const sampleMs = performance.now() - start;
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "窗口", exact: true }).click();
+  await page.getByRole("button", { name: "悬浮球", exact: true }).click();
+  await page.locator(".dock-ball-shell.idle").waitFor({ timeout: 5000 });
   const result = {
     checks: [
       "five surfaces",
       "persisted long-thinking threshold",
       "minimize and restore",
-      "colored stopped avatar with no loops",
+      "stopped avatar with no loops",
+      "dock directly from the note via the settings submenu",
     ],
     idleCpu: {
       sampleMs: Math.round(sampleMs),

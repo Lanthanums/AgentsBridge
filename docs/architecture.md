@@ -1,4 +1,4 @@
-# AgentsBridge v3.0
+# AgentsBridge v4.0
 
 使用 `npm run check:architecture -- --graph` 可查看模块依赖图。
 

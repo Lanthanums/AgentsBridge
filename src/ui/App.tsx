@@ -7,8 +7,12 @@ import {
   processCleanupUnverified,
 } from "../bridge/completion.mjs";
 import { workerKinds } from "../bridge/agents.mjs";
-import { artifactAccepted, latestArtifacts } from "../bridge/artifact-events.mjs";
+import {
+  artifactAccepted,
+  latestArtifacts,
+} from "../bridge/artifact-events.mjs";
 import { CollaborationCanvas } from "./CollaborationCanvas";
+import { SettingsMenu } from "./SettingsMenu";
 import { Icon } from "./Icon";
 import { DetailPanel, useDetailPanel } from "./DetailPanel";
 import { AgentAvatar } from "./AgentAvatar";
@@ -50,8 +54,7 @@ export default function App() {
     [longThreshold, setLongThreshold] = useState(() => {
       const saved = Number(localStorage.getItem("ab.avatarLongSeconds"));
       return saved >= 1 && saved <= 3600 ? saved : 60;
-    }),
-    [settings, setSettings] = useState(false);
+    });
   const dragPointer = useRef<number | null>(null);
   const busy = pendingActions > 0;
   const detailContent = useDetailPanel();
@@ -102,9 +105,12 @@ export default function App() {
     [model.messages, c?.id],
   );
   const cmds = Object.values(model.commands) as any[];
-  const active = c?.state === "stopped" ? [] : agents.filter((p) =>
-    ["working", "tool", "thinking", "suspected_stall"].includes(p.state),
-  );
+  const active =
+    c?.state === "stopped"
+      ? []
+      : agents.filter((p) =>
+          ["working", "tool", "thinking", "suspected_stall"].includes(p.state),
+        );
   const leader =
     active.find((p) => p.state === "tool") || active[0] || agents[0];
   const view = meta.floating ? (meta.docked ? "ball" : "floater") : "note";
@@ -154,7 +160,16 @@ export default function App() {
         ? "running"
         : "idle"
       : c?.state || "idle";
+  const alert = error && (
+    <div className="error-notice" role="alert">
+      {error}
+      <button aria-label="关闭错误" onClick={() => setError("")}>
+        <Icon name="close" />
+      </button>
+    </div>
+  );
   const composer = useTaskComposer({
+    alert,
     api,
     collaboration: c,
     participants: agents,
@@ -190,7 +205,8 @@ export default function App() {
       const visible = isVisible();
       setVisible(visible);
       if (visible) setTime(Date.now());
-      else if (document.documentElement.hasAttribute("data-native-hidden")) dragPointer.current = null;
+      else if (document.documentElement.hasAttribute("data-native-hidden"))
+        dragPointer.current = null;
     };
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("agentsbridge-visibilitychange", visibility);
@@ -254,7 +270,6 @@ export default function App() {
         detailContent.select(null);
         setOpenMessage(null);
         composer.dismiss();
-        setSettings(false);
       }
     };
     window.addEventListener("keydown", esc);
@@ -338,14 +353,11 @@ export default function App() {
         aria-labelledby="stop-title"
         className="dialog stop-dialog"
       >
-        <span className="eyebrow">停止是本轮合作的终态</span>
-        <h2 id="stop-title">立即停止合作？</h2>
-        <p>
-          阻止新消息投递，终止相关进程树。迟到回写将丢弃，不再唤醒任何 agent。
-        </p>
-        <p className="muted">后续工作可以从交接记录发起新一轮合作。</p>
+        <h2 id="stop-title">终止本轮合作及所有相关进程？</h2>
         <div className="dialog-actions">
-          <button onClick={() => setStopConfirm(false)}>返回</button>
+          <button autoFocus onClick={() => setStopConfirm(false)}>
+            返回
+          </button>
           <button className="solid-danger" disabled={busy} onClick={stop}>
             <Icon name="stop" />
             确认停止
@@ -582,110 +594,123 @@ export default function App() {
           <span className="brand-mark">
             <BrandIcon icons={meta.icons} />
           </span>
-          <div>
-            <span className="eyebrow">本地多智能体协作</span>
-            <h1>AgentsBridge</h1>
-          </div>
+          <h1>AgentsBridge</h1>
         </div>
         <span
-          className={`state ${c?.state || ""}`}
-          data-running={Boolean(
-            !terminal &&
-            c?.state === "active" &&
-            (active.length || pendingCount),
-          )}
-        >
-          <i />
-          {c ? stateLabel[c.state] : "等待开始"}
-          {c && agents.length > 0 && <small> · {agents.length} 位参与者</small>}
-        </span>
-        <div className="window-controls">{controls}</div>
-      </header>
-      <nav className="contextbar">
-        <span
-          className={`connection-status ${
+          className={`connection-status ${meta.replay ? "replay-tag" : meta.connected ? "live-tag" : "offline-tag"}`}
+          role="status"
+          title={
             meta.replay
-              ? "replay-tag"
+              ? "事件回放"
               : meta.connected
-                ? "live-tag"
-                : "offline-tag"
-          }`}
+                ? "本地事件流已连接"
+                : "离线 · 查看已落盘记录"
+          }
         >
-          <i />
           {meta.replay
             ? "事件回放"
             : meta.connected
               ? "本地事件流已连接"
               : "离线 · 查看已落盘记录"}
         </span>
-        {c && model.order.length === 1 && (
-          <span className="collaboration-title" title={c.title}>
-            {c.title}
+        <div className="window-controls">{controls}</div>
+      </header>
+      {c && (
+        <nav className="contextbar">
+          <span
+            className={`state ${c?.state || ""}`}
+            data-running={Boolean(
+              !terminal &&
+              c?.state === "active" &&
+              (active.length || pendingCount),
+            )}
+          >
+            <i />
+            {c ? stateLabel[c.state] : "等待开始"}
           </span>
-        )}
-        {model.order.length > 1 && (
-          <span className="history-picker">
-            <select
-              aria-label="选择合作"
-              title={c ? `${c.title} · ${stateLabel[c.state]}` : "选择合作"}
-              value={current || ""}
-              onChange={(e) => setSelected(e.target.value)}
-            >
-              {model.order.map((id: string) => (
-                <option key={id} value={id}>
-                  {model.collaborations[id].title} ·{" "}
-                  {stateLabel[model.collaborations[id].state]}
-                </option>
-              ))}
-            </select>
-            <span className="picker-arrow" aria-hidden="true">
-              <Icon name="chevron" />
-            </span>
-          </span>
-        )}
-        {!meta.replay &&
-          (meta.collaborations?.has_more || meta.index_offset > 0) && (
-            <span className="history-index-controls">
-              <button
-                className="icon-button"
-                aria-label="较新的合作"
-                disabled={!meta.index_offset}
-                onClick={() =>
-                  void action(() =>
-                    api.request(desktopRequests.historyIndex, { direction: "newer" }),
-                  )
-                }
-              >
-                <Icon name="arrow" />
-              </button>
-              <button
-                className="icon-button"
-                aria-label="较早的合作"
-                disabled={!meta.collaborations?.has_more}
-                onClick={() =>
-                  void action(() =>
-                    api.request(desktopRequests.historyIndex, { direction: "older" }),
-                  )
-                }
-              >
-                <Icon name="chevron" />
-              </button>
+          {c && model.order.length === 1 && (
+            <span className="collaboration-title" title={c.title}>
+              {c.title}
             </span>
           )}
-        <button className="new-button" onClick={() => composer.openNew()}>
-          <Icon name="plus" />
-          新合作
-        </button>
-      </nav>
+          {model.order.length > 1 && (
+            <span className="history-picker">
+              <select
+                aria-label="选择合作"
+                title={c ? `${c.title} · ${stateLabel[c.state]}` : "选择合作"}
+                value={current || ""}
+                onChange={(e) => setSelected(e.target.value)}
+              >
+                {model.order.map((id: string) => (
+                  <option key={id} value={id}>
+                    {model.collaborations[id].title}
+                    {id !== current &&
+                      " · " + stateLabel[model.collaborations[id].state]}
+                  </option>
+                ))}
+              </select>
+              <span className="picker-arrow" aria-hidden="true">
+                <Icon name="chevron" />
+              </span>
+            </span>
+          )}
+          {!meta.replay &&
+            (meta.collaborations?.has_more || meta.index_offset > 0) && (
+              <span className="history-index-controls">
+                <button
+                  className="icon-button"
+                  aria-label="较新的合作"
+                  disabled={!meta.index_offset}
+                  onClick={() =>
+                    void action(() =>
+                      api.request(desktopRequests.historyIndex, {
+                        direction: "newer",
+                      }),
+                    )
+                  }
+                >
+                  <Icon name="up" />
+                </button>
+                <button
+                  className="icon-button"
+                  aria-label="较早的合作"
+                  disabled={!meta.collaborations?.has_more}
+                  onClick={() =>
+                    void action(() =>
+                      api.request(desktopRequests.historyIndex, {
+                        direction: "older",
+                      }),
+                    )
+                  }
+                >
+                  <Icon name="chevron" />
+                </button>
+              </span>
+            )}
+          <button
+            className="new-button primary"
+            onClick={() => composer.openNew()}
+          >
+            <Icon name="plus" />
+            新合作
+          </button>
+        </nav>
+      )}
+      {!composer.dialog && !detailVisible && alert}
       {!c ? (
         <section className="welcome">
-          <span className="welcome-mark">
-            <BrandIcon icons={meta.icons} />
-          </span>
-          <span className="eyebrow">LOCAL AGENT WORKSPACE</span>
-          <h2>每一次交接，都有迹可循。</h2>
-          <p>消息、工具执行与文件交付，汇聚为一张协作便签。</p>
+          <div className="welcome-agents" aria-hidden="true">
+            {workerKinds.map((agent) => (
+              <AgentAvatar
+                key={agent}
+                agent={agent}
+                icons={meta.icons}
+                size="large"
+              />
+            ))}
+          </div>
           <button
+            aria-label="新合作"
             className="primary with-icon"
             onClick={() => composer.openNew()}
           >
@@ -695,10 +720,18 @@ export default function App() {
         </section>
       ) : (
         <>
-          <div className="workspace-body">
+          <div
+            className="workspace-body"
+            key={current}
+            onScroll={(e) => {
+              e.currentTarget.toggleAttribute(
+                "data-scrolled",
+                e.currentTarget.scrollTop > 0,
+              );
+            }}
+          >
             <CollaborationCanvas
               collaboration={c}
-              participantCount={agents.length}
               messages={messages}
               icons={meta.icons}
               terminal={terminal}
@@ -723,141 +756,125 @@ export default function App() {
                 detailContent.select({ kind: "agent", value: participant })
               }
             />
-            <section className="deliveries">
-              <div className="section-title">
-                <span>最近交付</span>
-                <div className="delivery-actions">
-                  {!terminal && !meta.replay && (
-                    <button className="text-button" onClick={composer.addTask}>
-                      <Icon name="plus" />
-                      追加任务
-                    </button>
-                  )}
-                  <button
-                    className="text-button"
-                    onClick={() => detailContent.select({ kind: "timeline" })}
-                  >
-                    <Icon name="history" />
-                    消息记录
-                  </button>
-                </div>
-              </div>
-              {c.handoff ? (
-                <div className="handoff">
-                  <span
-                    className="file-symbol"
-                    data-file={fileKind(c.handoff.path)}
-                  >
-                    <Icon name="file" />
-                  </span>
-                  <div>
-                    <div className="handoff-title">
-                      <b>本轮交接已生成</b>
-                      <time
-                        dateTime={c.handoff.time}
-                        title={new Date(c.handoff.time).toLocaleString("zh-CN")}
-                      >
-                        {relativeTime(c.handoff.time, time)}
-                      </time>
-                    </div>
-                    <p
-                      title={
-                        c.handoff.summary ||
-                        "目标、关键决策、未完成项与交付清单已整理。"
-                      }
+            {(c.handoff ||
+              artifacts.length > 0 ||
+              reviewNotice ||
+              recoveryNeeded) && (
+              <section className="deliveries">
+                {artifacts.length > 0 && !c.handoff && <h2>最近交付</h2>}
+                {c.handoff ? (
+                  <div className="handoff">
+                    <span
+                      className="file-symbol"
+                      data-file={fileKind(c.handoff.path)}
                     >
-                      {c.handoff.summary ||
-                        "目标、关键决策、未完成项与交付清单已整理。"}
-                    </p>
-                    <button
-                      className="secondary-button"
-                      onClick={() => detailContent.select({ kind: "handoff", value: c.handoff })}
-                    >
-                      查看交接
-                      <Icon name="arrow" />
-                    </button>
-                  </div>
-                  <button
-                    className="primary"
-                    disabled={cleanupUnverified || Boolean(c.handoff_error)}
-                    onClick={() => composer.openNew(c.id)}
-                  >
-                    <Icon name="plus" />
-                    {cleanupUnverified && c.processes?.verified !== false
-                      ? "等待进程回收确认…"
-                      : "发起下一轮合作"}
-                  </button>
-                </div>
-              ) : artifacts.length ? (
-                <div className="artifact-list">
-                  {artifacts
-                    .slice(-3)
-                    .reverse()
-                    .map((a: any) => (
-                      <button
-                        key={a.event_id}
-                        className="artifact-row"
-                        onClick={() =>
-                          detailContent.select({ kind: "artifact", value: a })
-                        }
-                      >
-                        <span
-                          className="file-symbol"
-                          data-file={fileKind(a.path)}
+                      <Icon name="file" />
+                    </span>
+                    <div>
+                      <div className="handoff-title">
+                        <b>本轮交接已生成</b>
+                        <time
+                          dateTime={c.handoff.time}
+                          title={new Date(c.handoff.time).toLocaleString(
+                            "zh-CN",
+                          )}
                         >
-                          <Icon name="file" />
-                        </span>
-                        <div>
-                          <b title={fileName(a.path)}>{fileName(a.path)}</b>
-                          <small title={a.summary}>
-                            {names[a.source_agent]} ·{" "}
-                            {artifactAccepted(c, a.event_id)
-                              ? "已验收"
-                              : a.shared
-                                ? "已分享"
-                                : "尚未分享"}{" "}
-                            · {relativeTime(a.time, time)} · {a.summary}
-                          </small>
-                        </div>
-                        <Icon name="arrow" />
-                      </button>
-                    ))}
-                </div>
-              ) : (
-                <p className="empty">交付文件将在这里汇总</p>
-              )}
-              {(reviewNotice || c.state === "stopped") && (
-                <div
-                  className="review-note"
-                  role={reviewNotice ? "alert" : undefined}
-                  data-warning={Boolean(reviewNotice)}
-                >
-                  <Icon name={reviewNotice ? "warning" : "info"} />
-                  <div>
-                    {reviewNotice && <strong>{reviewNotice}</strong>}
-                    {c.state === "stopped" && (
-                      <p>本轮已取消；后续工作请通过交接发起新合作。</p>
-                    )}
-                    {recoveryNeeded && (
+                          {relativeTime(c.handoff.time, time)}
+                        </time>
+                      </div>
+                      {c.handoff.summary && (
+                        <p title={c.handoff.summary}>{c.handoff.summary}</p>
+                      )}
                       <button
-                        className="text-button"
-                        disabled={busy}
+                        className="secondary-button"
                         onClick={() =>
-                          void action(() =>
-                            api.request(desktopRequests.stop, {
-                              collab_id: c.id,
-                              epoch: c.epoch,
-                            }),
-                          )
+                          detailContent.select({
+                            kind: "handoff",
+                            value: c.handoff,
+                          })
                         }
                       >
-                        重试清理与交接
+                        查看交接
+                        <Icon name="up" />
                       </button>
-                    )}
+                    </div>
+                    <button
+                      className="primary"
+                      disabled={cleanupUnverified || Boolean(c.handoff_error)}
+                      onClick={() => composer.openNew(c.id)}
+                    >
+                      <Icon name="plus" />
+                      {cleanupUnverified && c.processes?.verified !== false
+                        ? "等待进程回收确认…"
+                        : "发起下一轮合作"}
+                    </button>
                   </div>
-                </div>
-              )}
-            </section>
+                ) : artifacts.length ? (
+                  <div className="artifact-list">
+                    {artifacts
+                      .slice(-3)
+                      .reverse()
+                      .map((a: any) => (
+                        <button
+                          key={a.event_id}
+                          className="artifact-row"
+                          onClick={() =>
+                            detailContent.select({ kind: "artifact", value: a })
+                          }
+                        >
+                          <span
+                            className="file-symbol"
+                            data-file={fileKind(a.path)}
+                          >
+                            <Icon name="file" />
+                          </span>
+                          <div>
+                            <b title={fileName(a.path)}>{fileName(a.path)}</b>
+                            <small title={a.summary}>
+                              {names[a.source_agent]} ·{" "}
+                              {artifactAccepted(c, a.event_id)
+                                ? "已验收"
+                                : a.shared
+                                  ? "已分享"
+                                  : "尚未分享"}{" "}
+                              · {relativeTime(a.time, time)} · {a.summary}
+                            </small>
+                          </div>
+                          <Icon name="arrow" />
+                        </button>
+                      ))}
+                  </div>
+                ) : null}
+                {(reviewNotice || recoveryNeeded) && (
+                  <div
+                    className="review-note"
+                    role={reviewNotice ? "alert" : undefined}
+                    data-warning={Boolean(reviewNotice)}
+                  >
+                    <Icon name={reviewNotice ? "warning" : "info"} />
+                    <div>
+                      {reviewNotice && <strong>{reviewNotice}</strong>}
+                      {recoveryNeeded && (
+                        <button
+                          className="text-button"
+                          disabled={busy}
+                          onClick={() =>
+                            void action(() =>
+                              api.request(desktopRequests.stop, {
+                                collab_id: c.id,
+                                epoch: c.epoch,
+                              }),
+                            )
+                          }
+                        >
+                          重试清理与交接
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
             {!terminal &&
               completion.failed.map((t: any) => {
                 const canRetry =
@@ -897,14 +914,14 @@ export default function App() {
                 );
               })}
           </div>
-          {c.state !== "stopped" && (
+          {!terminal && (
             <div className="reviewbar">
               {c.state === "awaiting_review" && completion.ready ? (
                 <>
                   <span>
                     {c.reviewer && c.reviewer !== "user"
                       ? `等待 ${names[c.reviewer]} 验收。`
-                      : "所有已分配任务均已完成。"}
+                      : "任务已完成"}
                   </span>
                   {(!c.reviewer || c.reviewer === "user") && (
                     <>
@@ -943,7 +960,7 @@ export default function App() {
                     </>
                   )}
                 </>
-              ) : !terminal && completion.ready ? (
+              ) : completion.ready ? (
                 <>
                   <span>
                     {completedAgents}/{assignedAgents} 位已完成
@@ -967,85 +984,57 @@ export default function App() {
                 </>
               ) : (
                 <span className="muted">
-                  {c.state === "done"
-                    ? "交付已通过验收。"
-                    : assignedAgents
-                      ? `${completedAgents}/${assignedAgents} 位已完成${completion.failed.length ? ` · ${completion.failed.length} 项待处理` : ""}`
-                      : "等待派发任务。"}
+                  {assignedAgents
+                    ? `${completedAgents}/${assignedAgents} 位已完成${completion.failed.length ? ` · ${completion.failed.length} 项待处理` : ""}`
+                    : active.length
+                      ? ""
+                      : "等待派发任务"}
                 </span>
               )}
-              {!terminal && (
-                <button
-                  className="stop-action"
-                  title="停止合作"
-                  aria-label="停止合作"
-                  onClick={() => setStopConfirm(true)}
-                >
-                  <Icon name="stop" />
-                  <span>停止</span>
-                </button>
-              )}
+              <button
+                className="stop-action"
+                title="停止合作"
+                aria-label="停止合作"
+                onClick={() => setStopConfirm(true)}
+              >
+                <Icon name="stop" />
+                <span>停止</span>
+              </button>
             </div>
           )}
         </>
       )}
       <footer>
-        <span>
-          <Icon name="info" />
-          本地运行 · 消息与交付自动留存
-        </span>
         {c && (
-          <span className="usage">
-            {c.usage.has_known_tokens
-              ? `${c.usage.tokens.toLocaleString()} tokens（已报告部分）`
-              : "用量等待 CLI 报告"}
+          <div className="delivery-actions">
+            {!terminal && !meta.replay && (
+              <button className="text-button" onClick={composer.addTask}>
+                <Icon name="plus" />
+                追加任务
+              </button>
+            )}
+            <button
+              className="text-button"
+              onClick={() => detailContent.select({ kind: "timeline" })}
+            >
+              <Icon name="history" />
+              消息记录
+            </button>
+          </div>
+        )}
+        {c?.usage.has_known_tokens && (
+          <span className="usage" title="已报告部分">
+            {c.usage.tokens.toLocaleString()} tokens
           </span>
         )}
-        <button
-          type="button"
-          className="icon-button settings-toggle"
-          title="设置"
-          aria-label="设置"
-          aria-expanded={settings}
-          aria-controls="display-settings"
-          onClick={() => setSettings(!settings)}
-        >
-          <Icon name="settings" />
-        </button>
-        {settings && (
-          <section
-            className="display-settings"
-            id="display-settings"
-            aria-label="显示设置"
-          >
-            <label className="avatar-threshold">
-              思考较久阈值（秒）
-              <input
-                type="number"
-                min="1"
-                max="3600"
-                step="1"
-                defaultValue={longThreshold}
-                onBlur={(event) => {
-                  const seconds = event.currentTarget.valueAsNumber;
-                  if (
-                    !Number.isInteger(seconds) ||
-                    seconds < 1 ||
-                    seconds > 3600
-                  ) {
-                    event.currentTarget.value = String(longThreshold);
-                    return;
-                  }
-                  setLongThreshold(seconds);
-                  localStorage.setItem("ab.avatarLongSeconds", String(seconds));
-                }}
-              />
-            </label>
-          </section>
-        )}
+        <SettingsMenu
+          threshold={longThreshold}
+          onThreshold={setLongThreshold}
+        />
       </footer>
       {panel && c && (
         <DetailPanel
+          alert={detailVisible && !composer.dialog && alert}
           panel={panel}
           visible={detailVisible}
           collaboration={c}
@@ -1065,14 +1054,6 @@ export default function App() {
           isFresh={fresh}
           cue={cue}
         />
-      )}
-      {error && (
-        <div className="toast" role="alert">
-          {error}
-          <button aria-label="关闭错误" onClick={() => setError("")}>
-            <Icon name="close" />
-          </button>
-        </div>
       )}
       {stopDialog}
       {composer.dialog}

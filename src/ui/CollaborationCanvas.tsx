@@ -26,7 +26,6 @@ function Arrival() {
 
 type CanvasOptions = {
   collaboration: any;
-  participantCount: number;
   messages: any[];
   icons: Record<string, string>;
   terminal: boolean;
@@ -46,7 +45,6 @@ type CanvasOptions = {
 
 export function CollaborationCanvas({
   collaboration: c,
-  participantCount,
   messages,
   icons,
   terminal,
@@ -79,20 +77,13 @@ export function CollaborationCanvas({
   const { nodes, pairs } = useMemo(() => {
     return messageGraph(c?.participants || {}, messages);
   }, [c?.participants, messages]);
-  const firstRequest = messages.find((m: any) => m.type !== "result");
-  const nodeOrder = [
-    firstRequest?.from,
-    firstRequest?.to,
-    ...nodes.map((p: any) => p.agent),
-  ];
-  const order = [...new Set(nodeOrder.filter(Boolean))];
   const coords = positions(nodes.length);
   const centers = new Map<string, { x: number; y: number }>(
     nodes.map((p: any, i: number) => [
       p.agent,
       {
         x: (coords[i].x * graphSize.width) / 100,
-        y: (coords[i].y * graphSize.height) / 100 - 20,
+        y: (coords[i].y * graphSize.height) / 100 - 24,
       },
     ]),
   );
@@ -131,12 +122,6 @@ export function CollaborationCanvas({
       className={`canvas n${nodes.length}`}
       aria-label="协作关系图"
     >
-      <div className="canvas-caption">
-        <i />
-        协作现场 · {participantCount} 位参与者
-        {nodes.length > participantCount &&
-          ` · ${nodes.length - participantCount} 个外部端点`}
-      </div>
       <div className="graph-viewport">
         <div className="graph-stage" ref={setGraphStage}>
           {!nodes.length && <p className="graph-empty">等待派发第一条任务</p>}
@@ -164,7 +149,9 @@ export function CollaborationCanvas({
                 key={m.id}
                 className={`graph-edge ${kind}`}
                 data-fresh={fresh(m.id)}
-                data-active={!terminal && taskInFlight(taskById(c.tasks, m.task_id))}
+                data-active={
+                  !terminal && taskInFlight(taskById(c.tasks, m.task_id))
+                }
               >
                 <path
                   className={kind}
@@ -199,20 +186,11 @@ export function CollaborationCanvas({
                 key={p.agent}
                 className={`agent-node ${p.agent} agent-${p.agent} ${p.external ? "external" : ""}`}
                 data-agent-state={state}
-                style={
-                  {
-                    left: `${pos.x}%`,
-                    top: `calc(${pos.y}% - 20px)`,
-                    "--entry-order": order.indexOf(p.agent),
-                  } as React.CSSProperties
-                }
+                style={{
+                  left: `${pos.x}%`,
+                  top: `calc(${pos.y}% - 24px)`,
+                }}
               >
-                {actionText && !terminal && (
-                  <div className="action-bubble">
-                    <b>{p.state === "tool" ? "运行工具" : "当前动作"}</b>
-                    <span>{actionText}</span>
-                  </div>
-                )}
                 <button
                   className="node-disc"
                   aria-label={`查看 ${names[p.agent]} 动态`}
@@ -240,7 +218,10 @@ export function CollaborationCanvas({
                   {incomingMessage && <Arrival key={incomingMessage.id} />}
                 </button>
                 <strong>{names[p.agent]}</strong>
-                <span className={`agent-status ${state === "stopped" ? state : p.state}`} title={status}>
+                <span
+                  className={`agent-status ${state === "stopped" ? state : p.state}`}
+                  title={status}
+                >
                   {status}
                 </span>
               </div>

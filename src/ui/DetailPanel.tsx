@@ -7,7 +7,6 @@ import { names } from "./model.mjs";
 import { fileName } from "./presentation";
 import { artifactAccepted } from "../bridge/artifact-events.mjs";
 import { desktopRequests, replayMissingReference } from "../desktop/request-contract.mjs";
-import { historyPageSizes } from "../bridge/history-paging.mjs";
 
 const api = window.bridge;
 
@@ -65,6 +64,7 @@ export function useDetailPanel() {
 type Props = {
   panel: Selection;
   visible: boolean;
+  alert: React.ReactNode;
   collaboration: any;
   model: { collaborations: Record<string, any>; messages: any[]; latestMessageBefore?: number };
   messages: any[];
@@ -93,6 +93,7 @@ type Props = {
 };
 
 export function DetailPanel({
+  alert,
   panel,
   visible,
   collaboration: c,
@@ -186,10 +187,11 @@ export function DetailPanel({
           <Icon name="close" />
         </button>
       </div>
+      {alert}
       <div className={`detail-body detail-${panel.kind}`}>
         {panel.kind === "message" && (
           <>
-            <span className="eyebrow">
+            <span className="metadata">
               {panel.value.type === "result" ? "结果" : "请求"} ·{" "}
               {new Date(panel.value.time).toLocaleString("zh-CN")}
             </span>
@@ -212,7 +214,7 @@ export function DetailPanel({
               disabled={messageCopyText === undefined}
               onClick={() => copy(messageCopyText)}
             >
-              复制原文 ↗
+              <Icon name="copy" /> 复制原文
             </button>
             {cmds
               .filter(
@@ -248,7 +250,7 @@ export function DetailPanel({
                       >
                         {unavailable ? "重试读取输出"
                           : output?.status === "pending" ? "读取完整输出中…"
-                          : "展开完整输出 ↗"}
+                          : "展开完整输出"}
                       </button>
                     )}
                   </div>
@@ -434,7 +436,6 @@ export function DetailPanel({
             >
               回到最新
             </button>
-            <small>每页最多 {historyPageSizes.messages} 条，翻页替换当前页。</small>
           </div>
         )}
       </div>
@@ -444,8 +445,8 @@ export function DetailPanel({
 function FileCard({ a, action, accepted, approve }: any) {
   return (
     <div className="file-card">
-      <span className="eyebrow">
-        {a.shared ? "已分享" : "尚未分享"} · 来源任务可追溯
+      <span className="metadata">
+        {a.shared ? "已分享" : "尚未分享"}
       </span>
       <h3>{fileName(a.path)}</h3>
       <p>{a.summary}</p>
@@ -458,13 +459,13 @@ function FileCard({ a, action, accepted, approve }: any) {
           className="text-button"
           onClick={() => void action(() => api.openArtifact(a.event_id, false))}
         >
-          打开文件 ↗
+          <Icon name="arrow" /> 打开文件
         </button>
         <button
           className="text-button"
           onClick={() => void action(() => api.openArtifact(a.event_id, true))}
         >
-          所在目录 ↗
+          <Icon name="folder" /> 所在目录
         </button>
         {approve && !accepted && (
           <button className="text-button" onClick={() => void approve()}>

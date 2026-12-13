@@ -1,4 +1,4 @@
-# AgentsBridge v3.0
+# AgentsBridge v4.0
 
 [简体中文](README.md) · English
 
@@ -23,7 +23,7 @@ AgentsBridge is a local orchestration tool for multi-agent work on Windows. It c
 
 Declared write scopes prevent scheduling conflicts inside the bridge. They are **not** a filesystem sandbox. CLI permissions, authentication, and billing remain with the corresponding CLI and provider.
 
-Version 3.0 adds Antigravity ACP, model and reasoning selection, and updates history paging, session recovery and native floater gestures.
+Version 4.0 redesigns the desktop note, floater, and message history. Color avatars distinguish participants. The settings menu stays open as the pointer moves diagonally into a submenu. Antigravity negotiates capabilities over ACP at startup.
 
 ## Quick Start
 

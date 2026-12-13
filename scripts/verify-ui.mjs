@@ -299,15 +299,16 @@ async function verifyReplay(app, page, home) {
   if ((await page.getByRole("button", { name: /查看 .* 动态/ }).count()) !== 2)
     throw new Error("Expected two participants");
   checks.push("two participants");
-  await page
-    .locator(".heading .eyebrow")
-    .filter({ hasText: "本地多智能体协作" })
-    .waitFor();
+  await page.getByRole("heading", { name: "AgentsBridge" }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  if (!await page.evaluate(() => [...document.fonts].some(font =>
+    font.family.includes("Geist") && font.status === "loaded")))
+    throw new Error("Bundled Geist did not load");
   await page
     .locator(".collaboration-title")
     .filter({ hasText: "Parser 并发审查" })
     .waitFor();
-  checks.push("compact brand heading and secondary collaboration title");
+  checks.push("Geist brand heading and collaboration title");
   await assertIconsCentered(page);
   checks.push("agent icons are geometrically centered");
   const initial = await app.evaluate(({ BrowserWindow, screen }) => ({
@@ -436,9 +437,6 @@ async function verifyReplay(app, page, home) {
       const stage = document
         .querySelector(".graph-stage")
         .getBoundingClientRect();
-      const caption = document
-        .querySelector(".canvas-caption")
-        .getBoundingClientRect();
       const nodes = [...document.querySelectorAll(".agent-node")].map((el) =>
         el.getBoundingClientRect(),
       );
@@ -462,12 +460,12 @@ async function verifyReplay(app, page, home) {
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
         if (
-          n.top < caption.bottom + 12 ||
+          n.top < stage.top + 12 ||
           n.left < stage.left ||
           n.right > stage.right ||
           n.bottom > stage.bottom
         )
-          bad.push("node/caption/edge " + i);
+          bad.push("node/stage/edge " + i);
         for (let j = i + 1; j < nodes.length; j++) {
           const m = nodes[j];
           const horizontal = Math.max(n.left - m.right, m.left - n.right);
@@ -488,13 +486,9 @@ async function verifyReplay(app, page, home) {
         actions.right > innerWidth
       )
         bad.push("fixed actions overflow");
-      const eyebrow = document
-        .querySelector(".heading .eyebrow")
-        .getBoundingClientRect();
-      const heading = document
-        .querySelector(".heading h1")
-        .getBoundingClientRect();
-      if (heading.top - eyebrow.bottom > 3) bad.push("brand line gap");
+      const heading = document.querySelector(".heading h1").getBoundingClientRect();
+      const brand = document.querySelector(".brand-mark").getBoundingClientRect();
+      if (Math.abs(heading.top - brand.top) > 1) bad.push("brand alignment");
       if (
         document.querySelector(".note").scrollWidth >
         document.querySelector(".note").clientWidth
@@ -512,7 +506,7 @@ async function verifyReplay(app, page, home) {
       });
   }
   checks.push(
-    "twelve resize sizes preserve node spacing, caption clearance, fixed actions, header line gap and horizontal bounds",
+    "twelve resize sizes preserve node spacing, canvas clearance, fixed actions, brand alignment and horizontal bounds",
   );
   await app.evaluate(({ BrowserWindow }) =>
     BrowserWindow.getAllWindows()[0].setBounds({
@@ -554,14 +548,9 @@ async function verifyReplay(app, page, home) {
     () =>
       matchMedia("(prefers-color-scheme: dark)").matches &&
       getComputedStyle(document.querySelector(".note")).backgroundColor ===
-        "rgb(23, 24, 29)" &&
-      getComputedStyle(document.querySelector(".titlebar .window-controls"))
-        .backgroundColor === "rgb(16, 17, 22)" &&
-      getComputedStyle(document.querySelector(".message-chip"))
-        .backgroundColor === "rgb(32, 33, 39)" &&
-      getComputedStyle(document.querySelector(".agent-node.codex .node-disc"))
-        .getPropertyValue("--identity")
-        .trim() === "#b2a2fb",
+        "rgb(24, 24, 24)" &&
+      getComputedStyle(document.querySelector(".message-chip")).backgroundColor === "rgb(24, 24, 24)" &&
+      getComputedStyle(document.querySelector(".agent-status")).color !== "rgb(106, 106, 106)",
   );
   contrast = await page.evaluate(() => {
     const style = getComputedStyle(document.documentElement);
@@ -578,28 +567,15 @@ async function verifyReplay(app, page, home) {
       return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
     };
     const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
-    const cta = [
-      "--cta-start",
-      "--cta-end",
-      "--cta-hover-start",
-      "--cta-hover-end",
-    ];
     return {
-      cta: Math.min(...cta.map((token) => ratio(1, luminance(token)))),
-      agents: Object.fromEntries(
-        ["codex", "dsh", "kimi", "cursor"].map((agent) => [
-          agent,
-          ratio(luminance(`--agent-${agent}`), luminance("--surface-3")),
-        ]),
-      ),
+      cta: Math.min(...["--cta", "--cta-hover"].map((token) => ratio(1, luminance(token)))),
+      body: Math.min(...["--text", "--muted", "--accent"].map((token) =>
+        ratio(luminance(token), luminance("--surface-1")))),
     };
   });
-  if (
-    contrast.cta < 4.5 ||
-    Object.values(contrast.agents).some((value) => value < 4.5)
-  )
+  if (contrast.cta < 4.5 || contrast.body < 4.5)
     throw new Error(`Dark contrast regression: ${JSON.stringify(contrast)}`);
-  checks.push("CTA gradient stops and all four dark agent colors exceed 4.5:1");
+  checks.push("Solid primary actions, body and status colors exceed 4.5:1");
   await page.screenshot({ path: join(output, "04-four-agents-dark.png") });
   if (
     (await page
@@ -1083,7 +1059,7 @@ async function verifyPresentation(second, page) {
   );
   await page.getByRole("button", { name: "发起下一轮合作" }).click();
   await page.getByRole("heading", { name: "发起下一轮合作" }).waitFor();
-  await page.getByText("从上一轮交接继续").waitFor();
+  await page.getByLabel("项目目录").waitFor();
   await page.getByRole("button", { name: "将 DSH 设为首位" }).click();
   await page.locator(".agent-option.agent-dsh .first-badge").waitFor();
   if (

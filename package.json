@@ -1,6 +1,6 @@
 {
   "name": "agentsbridge",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
   "main": "dist/desktop/main.mjs",
@@ -20,6 +20,7 @@
     "probe:protocols": "node scripts/probe-protocols.mjs --live",
     "verify:adapters": "node scripts/verify-adapters.mjs",
     "verify:live": "node scripts/verify-live-mesh.mjs",
+    "verify:design": "node scripts/verify-ui-design.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
     "verify:paging": "node scripts/verify-paging-ui.mjs",
     "verify:memory": "node --expose-gc scripts/verify-history-memory.mjs",
@@ -35,9 +36,11 @@
     "react-dom": "19.2.0"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "5.3.1",
     "electron": "42.11.18",
     "esbuild": "0.28.1",
+    "playwright": "1.58.2",
     "prettier": "3.8.1",
-    "playwright": "1.58.2"
+    "reicon-react": "1.2.7"
   }
 }

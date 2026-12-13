@@ -1,6 +1,6 @@
-const chipHeight = 24;
-const compactWidth = 28;
-const gutter = 3;
+const chipHeight = 32;
+const compactWidth = 32;
+const gutter = 4;
 
 function box(x, y, halfWidth, top, bottom) {
   return {
@@ -57,10 +57,10 @@ function nearestFreePoint(preferred, width, stage, obstacles) {
 }
 
 export function placeMessageChips(edges, centers, stage) {
-  // Match the 56px agent icon and the 132px name/status column in style.css.
+  // Match the 56px agent icon and the 132px name/status column in graph.css.
   const obstacles = [...centers].flatMap(({ x, y }) => [
-    box(x, y, 31, -31, 31),
-    box(x, y, 66, 30, 67),
+    box(x, y, 32, -32, 32),
+    box(x, y, 66, 28, 80),
   ]);
   const placed = [];
   for (const edge of edges) {

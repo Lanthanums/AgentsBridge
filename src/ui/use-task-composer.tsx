@@ -1,8 +1,12 @@
 import React, { useMemo, useRef, useState } from "react";
 import { workerKinds } from "../bridge/agents.mjs";
 import { desktopRequests } from "../desktop/request-contract.mjs";
+import { Icon } from "./Icon";
 import { AgentAvatar } from "./AgentAvatar";
-import { ExecutionSettings, type ExecutionSelection } from "./ExecutionSettings";
+import {
+  ExecutionSettings,
+  type ExecutionSelection,
+} from "./ExecutionSettings";
 import { names } from "./model.mjs";
 import { useDebouncedRead } from "./use-debounced-read";
 
@@ -52,7 +56,10 @@ type Draft = {
 );
 type ComposerOptions = {
   api: {
-    request(method: keyof typeof desktopRequests, params?: Record<string, unknown>): Promise<any>;
+    request(
+      method: keyof typeof desktopRequests,
+      params?: Record<string, unknown>,
+    ): Promise<any>;
   };
   collaboration?: Collaboration;
   participants: { agent: string }[];
@@ -63,11 +70,16 @@ type ComposerOptions = {
   action: (callback: () => Promise<void>) => Promise<unknown>;
   setSelected: (id: string) => void;
   sendIcon: React.ReactNode;
+  alert: React.ReactNode;
 };
 
 function readCliAvailability({
-  api, cwd,
-}: { api: ComposerOptions["api"]; cwd: string }): Promise<CliAvailability> {
+  api,
+  cwd,
+}: {
+  api: ComposerOptions["api"];
+  cwd: string;
+}): Promise<CliAvailability> {
   return api.request(desktopRequests.capabilities, { cwd: cwd || undefined });
 }
 
@@ -82,6 +94,7 @@ export function useTaskComposer({
   action,
   setSelected,
   sendIcon,
+  alert,
 }: ComposerOptions) {
   const [form, setForm] = useState<Draft | null>(null);
   const [draftGeneration, setDraftGeneration] = useState(0);
@@ -108,21 +121,27 @@ export function useTaskComposer({
   );
   const capabilityCwd = form?.cwd ?? "";
   const capabilityQuery = useMemo(
-    () => showCapabilities ? { api, cwd: capabilityCwd } : null,
+    () => (showCapabilities ? { api, cwd: capabilityCwd } : null),
     [api, showCapabilities, capabilityCwd, draftGeneration],
   );
-  const { current: capabilityResult } = useDebouncedRead(capabilityQuery, 200, readCliAvailability);
-  const capabilities = capabilityResult?.status === "ready" ? capabilityResult.value : null;
+  const { current: capabilityResult } = useDebouncedRead(
+    capabilityQuery,
+    200,
+    readCliAvailability,
+  );
+  const capabilities =
+    capabilityResult?.status === "ready" ? capabilityResult.value : null;
   const missingCli = (agent: string) =>
     capabilities?.[agent]?.available === false;
   const formAgents: string[] =
     form?.agents?.filter((agent: string) => !missingCli(agent)) || [];
   const canSubmit = Boolean(
     form &&
-      !busy &&
-      !replay &&
-      (firstDispatch ||
-        (form.goal.trim() && (form.target || (form.cwd.trim() && formAgents.length)))),
+    !busy &&
+    !replay &&
+    (firstDispatch ||
+      (form.goal.trim() &&
+        (form.target || (form.cwd.trim() && formAgents.length)))),
   );
   async function submitDraft() {
     if (!canSubmit || !form || submitting.current) return;
@@ -138,9 +157,15 @@ export function useTaskComposer({
             execution: form.execution?.[form.to],
           };
           if (form.retry_task) {
-            await api.request(desktopRequests.retryTask, { ...request, task_id: form.retry_task });
+            await api.request(desktopRequests.retryTask, {
+              ...request,
+              task_id: form.retry_task,
+            });
           } else {
-            await api.request(desktopRequests.send, { ...request, id: sendId(form) });
+            await api.request(desktopRequests.send, {
+              ...request,
+              id: sendId(form),
+            });
           }
         } else {
           let request = form.firstDispatch;
@@ -209,6 +234,8 @@ export function useTaskComposer({
     <div className="scrim">
       <form
         className="dialog create-dialog"
+        role="dialog"
+        aria-modal="true"
         aria-labelledby="create-title"
         onSubmit={(e) => {
           e.preventDefault();
@@ -222,14 +249,7 @@ export function useTaskComposer({
           }
         }}
       >
-        <span className="eyebrow" title={form.target?.title}>
-          {form.target
-            ? form.target.title
-            : form.upstream
-              ? "从上一轮交接继续"
-              : "开启一轮新的协作"}
-        </span>
-        <h2 id="create-title">
+        <h2 id="create-title" title={form.target?.title}>
           {form.target
             ? form.retry_task
               ? "调整模型后重试"
@@ -238,150 +258,158 @@ export function useTaskComposer({
               ? "发起下一轮合作"
               : "发起合作"}
         </h2>
-        {form.target ? (
+        <div className="fields">
+          {form.target && (
+            <div className="draft-target" title={form.target.title}>
+              {form.target.title}
+            </div>
+          )}
+          {form.target ? (
+            <label>
+              接收任务的 agent
+              <select
+                value={form.to}
+                disabled={busy || Boolean(form.retry_task)}
+                onChange={(e) => setForm({ ...form, to: e.target.value })}
+              >
+                {workerKinds.map((k) => (
+                  <option key={k} value={k}>
+                    {names[k]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <label>
+              项目目录
+              <input
+                required
+                className="path-input"
+                title={form.cwd}
+                value={form.cwd}
+                readOnly={busy || Boolean(firstDispatch)}
+                onChange={(e) => setForm({ ...form, cwd: e.target.value })}
+                placeholder="E:\项目目录"
+              />
+            </label>
+          )}
           <label>
-            接收任务的 agent
-            <select
-              value={form.to}
-              disabled={busy || Boolean(form.retry_task)}
-              onChange={(e) => setForm({ ...form, to: e.target.value })}
-            >
-              {workerKinds.map((k) => (
-                <option key={k} value={k}>
-                  {names[k]}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : (
-          <label>
-            项目目录
-            <input
+            {form.target ? "任务说明" : "本轮目标"}
+            <textarea
               required
-              className="path-input"
-              title={form.cwd}
-              value={form.cwd}
-              readOnly={busy || Boolean(firstDispatch)}
-              onChange={(e) => setForm({ ...form, cwd: e.target.value })}
-              placeholder="E:\项目目录"
+              readOnly={busy || Boolean(form.retry_task || firstDispatch)}
+              autoFocus
+              value={form.goal}
+              onChange={(e) => setForm({ ...form, goal: e.target.value })}
             />
           </label>
-        )}
-        <label>
-          {form.target ? "任务说明" : "本轮目标"}
-          <textarea
-            required
-            readOnly={busy || Boolean(form.retry_task || firstDispatch)}
-            autoFocus
-            value={form.goal}
-            onChange={(e) => setForm({ ...form, goal: e.target.value })}
-            placeholder="说明目标、约束与期望交付"
-          />
-        </label>
-        {firstDispatch && (
-          <p role="status">
-            合作已创建，首位接收者为 {names[firstDispatch.to]}。
-          </p>
-        )}
-        {!form.target && !firstDispatch && (
-          <fieldset className="participant-field" disabled={busy}>
-            <legend>
-              参与者 <small>第一位负责接收目标</small>
-            </legend>
-            <div className="agent-options">
-              {workerKinds.map((k) => (
-                <div
-                  className={`agent-option agent-${k}`}
-                  key={k}
-                  data-cli-missing={missingCli(k) || undefined}
-                >
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={formAgents.includes(k)}
-                      disabled={missingCli(k)}
-                      onChange={(e) =>
-                        setForm({
-                          ...form,
-                          agents: e.target.checked
-                            ? [...form.agents, k]
-                            : form.agents.filter((a: string) => a !== k),
-                        })
-                      }
-                    />
-                    <AgentAvatar
-                      agent={k}
-                      icons={icons}
-                      state={missingCli(k) ? "missing" : "idle"}
-                    />
-                    <span className="option-copy">
-                      <strong title={names[k]}>{names[k]}</strong>
-                      {showCapabilities &&
-                        typeof capabilities?.[k]?.available === "boolean" && (
-                          <small
-                            className="option-availability"
-                            data-available={capabilities[k].available}
-                          >
-                            {capabilities[k].available
-                              ? "已检测到 CLI"
-                              : "未检测到 CLI"}
-                          </small>
-                        )}
-                    </span>
-                  </label>
-                  {formAgents[0] === k ? (
-                    <span className="first-badge">首位</span>
-                  ) : (
-                    formAgents.includes(k) && (
-                      <button
-                        type="button"
-                        className="first-action"
-                        title={`设为首位 · ${names[k]}`}
-                        aria-label={`将 ${names[k]} 设为首位`}
-                        onClick={() =>
+          {firstDispatch && (
+            <p role="status">
+              合作已创建，首位接收者为 {names[firstDispatch.to]}。
+            </p>
+          )}
+          {!form.target && !firstDispatch && (
+            <fieldset className="participant-field" disabled={busy}>
+              <legend>参与者</legend>
+              <div className="agent-options">
+                {workerKinds.map((k) => (
+                  <div
+                    className={`agent-option agent-${k}`}
+                    key={k}
+                    data-cli-missing={missingCli(k) || undefined}
+                  >
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={formAgents.includes(k)}
+                        disabled={missingCli(k)}
+                        onChange={(e) =>
                           setForm({
                             ...form,
-                            agents: [
-                              k,
-                              ...form.agents.filter(
-                                (agent: string) => agent !== k,
-                              ),
-                            ],
+                            agents: e.target.checked
+                              ? [...form.agents, k]
+                              : form.agents.filter((a: string) => a !== k),
                           })
                         }
+                      />
+                      <AgentAvatar
+                        agent={k}
+                        icons={icons}
+                        state={missingCli(k) ? "missing" : "idle"}
+                      />
+                      <span className="option-copy">
+                        <strong title={names[k]}>{names[k]}</strong>
+                        {showCapabilities &&
+                          typeof capabilities?.[k]?.available === "boolean" && (
+                            <span
+                              className="option-availability"
+                              data-available={capabilities[k].available}
+                              title={
+                                capabilities[k].available
+                                  ? "CLI 可用"
+                                  : "未检测到 CLI"
+                              }
+                            />
+                          )}
+                      </span>
+                    </label>
+                    {formAgents[0] === k ? (
+                      <span
+                        className="first-badge"
+                        aria-label="首位"
+                        title="首位接收者"
                       >
-                        设为首位
-                      </button>
-                    )
-                  )}
-                </div>
-              ))}
-            </div>
-            <p className="google-agent-guide">
-              <strong>Antigravity</strong> 日常开发可选 Neon。多步任务可选
-              Orchestrator (Neon)，由 Neon 规划复核，Hydrogen 实现并跑测试。
-            </p>
-          </fieldset>
-        )}
-        {!firstDispatch && (
-          <ExecutionSettings
-            inherit={Boolean(form.target)}
-            agents={form.target ? [form.to] : formAgents}
-            cwd={form.target ? form.target.cwd : form.cwd}
-            values={form.execution}
-            onChange={(execution) => {
-              if (!submitting.current) setForm({ ...form, execution });
-            }}
-          />
-        )}
+                        <Icon name="pin" />
+                      </span>
+                    ) : (
+                      formAgents.includes(k) && (
+                        <button
+                          type="button"
+                          className="first-action"
+                          title={`设为首位 · ${names[k]}`}
+                          aria-label={`将 ${names[k]} 设为首位`}
+                          onClick={() =>
+                            setForm({
+                              ...form,
+                              agents: [
+                                k,
+                                ...form.agents.filter(
+                                  (agent: string) => agent !== k,
+                                ),
+                              ],
+                            })
+                          }
+                        >
+                          <Icon name="pin" />
+                        </button>
+                      )
+                    )}
+                  </div>
+                ))}
+              </div>
+            </fieldset>
+          )}
+          {!firstDispatch && (
+            <ExecutionSettings
+              inherit={Boolean(form.target)}
+              agents={form.target ? [form.to] : formAgents}
+              cwd={form.target ? form.target.cwd : form.cwd}
+              values={form.execution}
+              onChange={(execution) => {
+                if (!submitting.current) setForm({ ...form, execution });
+              }}
+            />
+          )}
+        </div>
+        {alert}
         <div className="dialog-actions">
           <button type="button" onClick={dismiss} disabled={busy}>
             返回
           </button>
-          <kbd className="submit-shortcut">Ctrl + Enter</kbd>
           <button
             className="primary"
             ref={submit}
+            title="Ctrl + Enter"
             aria-keyshortcuts="Control+Enter"
             disabled={!canSubmit}
             type="submit"

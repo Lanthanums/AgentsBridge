@@ -215,7 +215,7 @@ try {
       { timeout },
     );
   await chip
-    .locator('.chip-symbol svg path[d="m22 2-7 20-4-9-9-4Z"]')
+    .locator('.chip-symbol [data-icon="send"] svg.reicon')
     .waitFor();
   if (await page.locator(".connections circle").count())
     throw new Error("Message signal circles are still rendered on the graph");
@@ -225,7 +225,7 @@ try {
     () =>
       document
         .querySelector('.message-chip[aria-label="Kimi 到 DSH 请求"]')
-        .getBoundingClientRect().width <= 28.5,
+        .getBoundingClientRect().width <= 32.5,
   );
   await page.screenshot({ path: join(root, "bubble-collapsed.png") });
   await chip.hover();
@@ -387,7 +387,7 @@ try {
   });
   const resultChip = page.getByRole("button", { name: "Codex 到 Kimi 结果" });
   await resultChip
-    .locator('.chip-symbol svg path[d="m5 12 4 4L19 6"]')
+    .locator('.chip-symbol [data-icon="check"] svg.reicon')
     .waitFor();
   await resultChip.click();
   const panel = page.getByRole("region", { name: "消息正文" });
@@ -500,7 +500,7 @@ try {
       !document.querySelector('.create-dialog button[type="submit"]').disabled,
   );
   checks.push(
-    "participant cards show existing CLI detection and goal validation gates submission",
+    "participant options show existing CLI detection and goal validation gates submission",
   );
   rejectNextPrompt = true;
   await page.getByLabel("本轮目标").press("Control+Enter");

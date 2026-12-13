@@ -246,7 +246,7 @@ async function placeDock(display, preview = false) {
   });
 }
 async function dockToEdge(display = displayForWindow()) {
-  if (geometryTransition || !presentation.floating || presentation.docked) return;
+  if (geometryTransition || presentation.docked) return;
   save();
   if (!await placeDock(display)) return;
   startDockHoverWatcher();

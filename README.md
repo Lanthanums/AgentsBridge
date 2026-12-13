@@ -1,4 +1,4 @@
-# AgentsBridge v3.0
+# AgentsBridge v4.0
 
 简体中文 · [English](README.en.md)
 
@@ -23,7 +23,7 @@ AgentsBridge 是一个面向 Windows 的本地多智能体协作工具。它以�
 
 声明写范围用于防止桥内调度冲突，**不是**文件系统沙箱。实际权限、鉴权和计费仍由 CLI 及供应商决定。
 
-v3.0 加入 Antigravity ACP、模型选择和推理强度设置，更新了历史分页、会话恢复和原生悬浮条。Antigravity 在启动时协商能力。
+v4.0 重新设计了协作便签、悬浮条和消息记录。彩色 Agent 头像方便区分参与者。在设置菜单中，鼠标斜向移入子菜单时会保留当前选项。Antigravity 仍通过 ACP 在启动时协商能力。
 
 ## 快速开始
 

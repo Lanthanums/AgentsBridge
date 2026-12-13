@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { Icon } from "./Icon";
 import { findCursorModel, isCursorNativeVariant } from "../bridge/cursor-models.mjs";
 import { desktopRequests } from "../desktop/request-contract.mjs";
 import { names } from "./model.mjs";
@@ -149,15 +150,13 @@ export function ExecutionSettings({
   return (
     <details
       className="execution-settings"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        const section = e.currentTarget;
+        setOpen(section.open);
+        if (section.open) section.scrollIntoView({ block: "start" });
+      }}
     >
-      <summary>模型与思考强度</summary>
-      <p>
-        {inherit
-          ? "未指定时沿用本轮已选配置；新 agent 使用 CLI 默认。"
-          : "由发起者为每位 agent 选择；未指定时保留 CLI 默认。"}
-        不修改全局配置。
-      </p>
+      <summary><Icon name="chevron" />模型与思考强度</summary>
       {open &&
         agents.map((agent) => (
           <AgentOptions

@@ -2,12 +2,19 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AgentAvatar } from "./AgentAvatar";
 import { Icon } from "./Icon";
 import { replayMissingReference } from "../desktop/request-contract.mjs";
-import { contentReferenceKey, messageContentReference, readContentReference, type ReferenceResult } from "./content-references.mjs";
+import {
+  contentReferenceKey,
+  messageContentReference,
+  readContentReference,
+  type ReferenceResult,
+} from "./content-references.mjs";
 import { names } from "./model.mjs";
 
 const api = window.bridge;
 function useMessageBody(message: any, open: boolean) {
-  const [result, setResult] = useState<(ReferenceResult & { key: string }) | null>(null);
+  const [result, setResult] = useState<
+    (ReferenceResult & { key: string }) | null
+  >(null);
   const ref = useMemo(
     () => messageContentReference(message),
     [message.full_ref, message.body],
@@ -27,9 +34,13 @@ function useMessageBody(message: any, open: boolean) {
     };
   }, [open, fullText, key]);
   return {
-    text: fullText ?? (current?.status === "missing" ? replayMissingReference : message.body || "（空消息）"),
+    text:
+      fullText ??
+      (current?.status === "missing"
+        ? replayMissingReference
+        : message.body || "（空消息）"),
     loadFailed: current?.status === "failed",
-    copyText: ref ? fullText : message.body ?? "",
+    copyText: ref ? fullText : (message.body ?? ""),
   };
 }
 export function MessageChip({
@@ -45,12 +56,9 @@ export function MessageChip({
   const result = message.type === "result";
   const label = `${names[message.from]} 到 ${names[message.to]} ${result ? "结果" : "请求"}`;
   const panelId = `message-popover-${message.seq}`;
-  const panelWidth = Math.min(232, stage.width - 12);
+  const panelWidth = Math.min(304, stage.width - 16);
   const above = y >= stage.height / 2;
-  const panelHeight = Math.max(
-    64,
-    Math.min(176, (above ? y : stage.height - y) - 14),
-  );
+  const panelHeight = Math.min(208, (above ? y : stage.height - y) - 28);
   const anchor = useRef<HTMLButtonElement>(null);
   return (
     <>
@@ -67,7 +75,14 @@ export function MessageChip({
         <span className="chip-symbol" aria-hidden="true">
           <Icon name={result ? "check" : "send"} />
         </span>
-        <span className="chip-preview" aria-hidden="true">
+        <span
+          className="chip-preview"
+          aria-hidden="true"
+          style={{
+            left: Math.max(8, Math.min(x - 88, stage.width - 184)) - x + 16,
+            [y > 64 ? "bottom" : "top"]: 36,
+          }}
+        >
           {message.body || "查看消息"}
         </span>
       </button>
@@ -82,10 +97,10 @@ export function MessageChip({
         }}
         style={{
           left: Math.max(
-            6,
-            Math.min(x - panelWidth / 2, stage.width - panelWidth - 6),
+            8,
+            Math.min(x - panelWidth / 2, stage.width - panelWidth - 8),
           ),
-          [above ? "bottom" : "top"]: (above ? stage.height - y : y) + 18,
+          [above ? "bottom" : "top"]: (above ? stage.height - y : y) + 20,
           width: panelWidth,
           maxHeight: panelHeight,
         }}
@@ -170,7 +185,9 @@ export function TimelineMessage({
           <button
             className="text-button"
             disabled={copyText === null}
-            onClick={() => { if (copyText !== null) api.copy(copyText); }}
+            onClick={() => {
+              if (copyText !== null) api.copy(copyText);
+            }}
           >
             <Icon name="copy" />
             复制原文

@@ -26,6 +26,8 @@
   filter: grayscale(1);
 }
 .avatar-fallback {
+  display: grid;
+  place-items: center;
   color: var(--avatar-ink);
   font-weight: var(--weight-strong);
 }

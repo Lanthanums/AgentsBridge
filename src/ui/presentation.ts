@@ -40,11 +40,49 @@ export function fileKind(path = "") {
 type Point = { x: number; y: number };
 
 export function edgeGeometry(a: Point, b: Point, paired: boolean) {
+  // Approach the upper avatar from its side so lines and arrowheads clear
+  // the name and two lines of status below it, including on a return route.
+  if (Math.abs(a.y - b.y) > 80) {
+    const down = a.y < b.y;
+    const top = down ? a : b;
+    const bottom = down ? b : a;
+    const offset = bottom.x - top.x;
+    const side = Math.sign(offset) || (paired && !down ? -1 : 1);
+    const lane = paired && offset ? (down ? 16 : -16) : 0;
+    const bendX =
+      top.x + side * (Math.max(108, Math.abs(offset) * 0.6) + lane * 1.5);
+    const start = { x: top.x + side * 36, y: top.y - lane / 2 };
+    const end =
+      Math.abs(offset) < 64
+        ? { x: bottom.x + side * 36, y: bottom.y }
+        : { x: bottom.x - side * (lane < 0 ? 24 : 0), y: bottom.y - 36 };
+    const wide = Math.abs(offset) > 156 && !paired;
+    if (wide) {
+      start.y += 32;
+      end.x -= side * 36;
+      end.y += 36;
+    }
+    const points = [
+      start,
+      { x: bendX, y: start.y },
+      { x: bendX, y: end.y },
+      end,
+    ];
+    if (!down) points.reverse();
+    const [first, ...rest] = points.map((p) => p.x + " " + p.y);
+    return {
+      path: "M " + first + " C " + rest.join(" "),
+      labelX: wide
+        ? (bendX + end.x) / 2
+        : (start.x + end.x + 6 * bendX) / 8,
+      labelY: wide ? end.y - 12 : (start.y + end.y) / 2,
+    };
+  }
   const length = Math.hypot(b.x - a.x, b.y - a.y) || 1;
   const dx = (b.x - a.x) / length;
   const dy = (b.y - a.y) / length;
-  const inset = Math.min(39, length / 3);
-  const lane = paired ? 9 : 0;
+  const inset = Math.min(40, length / 3);
+  const lane = paired ? 12 : 0;
   const bow = Math.min(32, length * 0.16);
   const start = {
     x: a.x + dx * inset - dy * lane,

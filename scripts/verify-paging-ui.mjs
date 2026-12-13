@@ -1021,7 +1021,7 @@ try {
 
   await page.getByLabel("选择合作").selectOption("history-32");
   await page.locator('select[aria-label="选择合作"][title^="History 32 ·"]').waitFor();
-  assert.equal(await page.locator(".usage").textContent(), "0 tokens（已报告部分）");
+  assert.equal(await page.locator(".usage").textContent(), "0 tokens");
   await page.getByLabel("选择合作").selectOption("history-39");
   await page.locator('select[aria-label="选择合作"][title^="History 39 ·"]').waitFor();
   checks.push("history displays zero reported tokens when other usage was unavailable");
@@ -1707,7 +1707,7 @@ try {
   assert.ok(alternateModels.models.some(({ id }) => id === "fixture-workspace-specific"));
   await select(alternate.id);
   await currentCollaboration.filter({ hasText: "Draft fixture alternate" }).waitFor({ state: "attached" });
-  await page.locator(".create-dialog .eyebrow").filter({ hasText: "Draft fixture target" }).waitFor();
+  await page.locator(".create-dialog .draft-target").filter({ hasText: "Draft fixture target" }).waitFor();
   await page.locator(".execution-settings summary").click();
   const scopedModel = page.getByLabel("DSH 模型", { exact: true });
   await scopedModel.selectOption("fixture-primary");

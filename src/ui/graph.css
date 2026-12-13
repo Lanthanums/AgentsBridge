@@ -1,0 +1,188 @@
+.canvas {
+  flex: 1 0 280px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+}
+.canvas:is(.n0, .n1, .n2) {
+  flex-basis: 272px;
+}
+.graph-viewport {
+  height: 100%;
+  width: min(100%, 880px);
+  max-height: 520px;
+}
+.graph-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  isolation: isolate;
+}
+.graph-empty {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.connections {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.connections marker {
+  fill: var(--muted);
+}
+.connections marker.request {
+  fill: var(--accent);
+}
+.graph-edge > path {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+}
+.graph-edge > path.request {
+  stroke: var(--accent);
+}
+.graph-edge[data-active="true"] > path {
+  stroke-dasharray: 4 8;
+  animation: flow 1s linear infinite;
+}
+@keyframes flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+.agent-node {
+  position: absolute;
+  width: 132px;
+  transform: translate(-50%, -28px);
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 4px;
+  pointer-events: none;
+}
+.arrival-echo {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.node-disc {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  pointer-events: auto;
+  padding: 4px;
+  border-radius: 16px;
+  background: var(--surface-1);
+}
+.agent-node strong {
+  line-height: 20px;
+  font-size: 16px;
+  background: var(--surface-1);
+  padding-inline: 4px;
+}
+.agent-status {
+  max-width: 100%;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--surface-1);
+}
+.agent-node:is(
+    [data-agent-state="thinking"],
+    [data-agent-state="working"],
+    [data-agent-state="tool"]
+  )
+  .agent-status {
+  color: var(--accent);
+}
+:is(.n5, .n6) .agent-node {
+  width: min(132px, 28%);
+}
+.message-chip {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 4px;
+  background: var(--surface-1);
+  color: var(--accent);
+  border-radius: 16px;
+}
+.message-chip.result {
+  color: var(--muted);
+}
+.message-chip[aria-expanded="true"] {
+  background: var(--accent-soft);
+}
+.chip-symbol {
+  display: flex;
+}
+.chip-preview {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms;
+  width: max-content;
+  max-width: 176px;
+  padding: 8px 12px;
+  overflow: hidden;
+  background: var(--text);
+  color: var(--surface-1);
+  border-radius: 8px;
+  text-overflow: ellipsis;
+  font-weight: 400;
+}
+.message-chip:is(:hover, :focus-visible) {
+  z-index: 2;
+}
+.message-chip[aria-expanded="false"]:is(:hover, :focus-visible) .chip-preview {
+  opacity: 1;
+  transition-delay: 160ms;
+}
+.message-popover[data-open="true"] {
+  animation: reveal 120ms var(--ease-enter);
+}
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.message-popover {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 16px;
+  gap: 4px;
+  width: max-content;
+}
+:is(.message-popover, .details)[data-open="false"] {
+  display: none;
+}
+.message-popover header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.message-popover-body {
+  overflow: auto;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.message-popover .text-button {
+  padding: 0;
+  align-self: flex-start;
+}
+.message-popover-details {
+  margin-top: auto;
+}

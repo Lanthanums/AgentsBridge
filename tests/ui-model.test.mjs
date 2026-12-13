@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { insideMenuTriangle } from "../src/ui/menu-aim.mjs";
 import { placeMessageChips } from "../src/ui/chip-layout.mjs";
 import { avatarStateFor, projectAvatarEvent } from "../src/ui/avatar-state.mjs";
 import {
@@ -184,11 +185,30 @@ test("avatars distinguish long thinking, inferred stall and the designated revie
   );
 });
 
+test("submenu aim follows the near edge on either side and excludes paths moving away", () => {
+  const origin = { x: 200, y: 120 };
+  for (const direction of [-1, 1]) {
+    const edge = origin.x + direction * 80;
+    const rect = { left: edge - (direction < 0 ? 120 : 0), top: 40, bottom: 160 };
+    rect.right = rect.left + 120;
+    const inside = (dx, y) =>
+      insideMenuTriangle(origin, { x: origin.x + direction * dx, y }, rect);
+    assert.ok(inside(40, 80));
+    assert.ok(inside(40, 140));
+    assert.ok(inside(80, 40));
+    assert.ok(inside(80, 160));
+    assert.equal(inside(40, 79), false);
+    assert.equal(inside(40, 141), false);
+    assert.equal(inside(-4, 120), false);
+    assert.equal(inside(84, 120), false);
+  }
+});
+
 test("compact bubbles stay clear of agent labels and nearby bubbles in a narrow six-node canvas", () => {
   const stage = { width: 380, height: 282 };
   const centers = positions(6).map((p) => ({
     x: (p.x * stage.width) / 100,
-    y: (p.y * stage.height) / 100 - 20,
+    y: (p.y * stage.height) / 100 - 24,
   }));
   const edges = [
     [0, 3],
@@ -204,18 +224,18 @@ test("compact bubbles stay clear of agent labels and nearby bubbles in a narrow 
   const chips = placeMessageChips(edges, centers, stage);
   assert.equal(chips.length, edges.length);
   for (const [i, chip] of chips.entries()) {
-    assert.ok(chip.x >= 14 && chip.x <= stage.width - 14);
-    assert.ok(chip.y >= 12 && chip.y <= stage.height - 12);
+    assert.ok(chip.x >= 16 && chip.x <= stage.width - 16);
+    assert.ok(chip.y >= 16 && chip.y <= stage.height - 16);
     for (const center of centers) {
       assert.ok(
-        Math.abs(chip.x - center.x) >= 80 ||
-          chip.y + 12 <= center.y + 30 ||
-          chip.y - 12 >= center.y + 67,
+        Math.abs(chip.x - center.x) >= 82 ||
+          chip.y + 16 <= center.y + 28 ||
+          chip.y - 16 >= center.y + 80,
       );
     }
     for (const other of chips.slice(0, i)) {
       assert.ok(
-        Math.abs(chip.x - other.x) >= 28 || Math.abs(chip.y - other.y) >= 24,
+        Math.abs(chip.x - other.x) >= 32 || Math.abs(chip.y - other.y) >= 32,
       );
     }
   }
