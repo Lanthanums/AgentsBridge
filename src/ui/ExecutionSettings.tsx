@@ -122,7 +122,7 @@ function AgentOptions({ agent, cwd, value, onChange, inherit }: {
       </label>
       {reply?.status === "failed" ? (
         <small role="status">
-          选项读取失败：{reply.error instanceof Error ? reply.error.message : String(reply.error)}。可保留 CLI 默认。
+          <span className="copyable">选项读取失败：{reply.error instanceof Error ? reply.error.message : String(reply.error)}</span>。可保留 CLI 默认。
           <button type="button" onClick={() => setAttempt((previous) => previous + 1)}>
             重试读取
           </button>

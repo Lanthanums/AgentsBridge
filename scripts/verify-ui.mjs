@@ -1139,7 +1139,7 @@ async function verifyPresentation(second, page) {
   );
   idle.machine_percent = +(idle.one_core_percent / cpus().length).toFixed(3);
   const historyTitle =
-    "AgentsBridge 2.0 · 工程验收 · 这是用于检查历史记录选择栏中文长标题与状态文字溢出的协作记录";
+    "Parser 示例项目 · 布局测试 · 这是用于检查历史记录选择栏中文长标题与状态文字溢出的协作记录";
   await second.evaluate(
     ({ BrowserWindow }, { title, channel }) =>
       BrowserWindow.getAllWindows()[0].webContents.send(channel, {

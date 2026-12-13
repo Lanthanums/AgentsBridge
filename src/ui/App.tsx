@@ -12,6 +12,7 @@ import {
   latestArtifacts,
 } from "../bridge/artifact-events.mjs";
 import { CollaborationCanvas } from "./CollaborationCanvas";
+import { Modal } from "./Modal";
 import { SettingsMenu } from "./SettingsMenu";
 import { Icon } from "./Icon";
 import { DetailPanel, useDetailPanel } from "./DetailPanel";
@@ -39,7 +40,7 @@ const isVisible = () =>
   !document.documentElement.hasAttribute("data-native-hidden");
 function BrandIcon({ icons }: any) {
   return icons.brand ? (
-    <img className="brand-image" src={icons.brand} alt="AgentsBridge" />
+    <img draggable={false} className="brand-image" src={icons.brand} alt="AgentsBridge" />
   ) : (
     <Icon name="brand" />
   );
@@ -57,6 +58,7 @@ export default function App() {
     });
   const dragPointer = useRef<number | null>(null);
   const busy = pendingActions > 0;
+  const press = useRef<{ x: number; y: number } | null>(null);
   const detailContent = useDetailPanel();
   const detail = detailContent.selected;
   const lastDetail = useRef<any>(null);
@@ -162,7 +164,7 @@ export default function App() {
       : c?.state || "idle";
   const alert = error && (
     <div className="error-notice" role="alert">
-      {error}
+      <span>{error}</span>
       <button aria-label="关闭错误" onClick={() => setError("")}>
         <Icon name="close" />
       </button>
@@ -265,7 +267,7 @@ export default function App() {
   }, [needsDeliveryClock, needsClock]);
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented) {
         setStopConfirm(false);
         detailContent.select(null);
         setOpenMessage(null);
@@ -346,16 +348,11 @@ export default function App() {
     </>
   );
   const stopDialog = stopConfirm && (
-    <div className="scrim">
-      <section
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="stop-title"
-        className="dialog stop-dialog"
-      >
+    <Modal titleId="stop-title" alert onDismiss={() => setStopConfirm(false)}>
+      <section className="dialog stop-dialog">
         <h2 id="stop-title">终止本轮合作及所有相关进程？</h2>
         <div className="dialog-actions">
-          <button autoFocus onClick={() => setStopConfirm(false)}>
+          <button data-initial-focus onClick={() => setStopConfirm(false)}>
             返回
           </button>
           <button className="solid-danger" disabled={busy} onClick={stop}>
@@ -364,7 +361,7 @@ export default function App() {
           </button>
         </div>
       </section>
-    </div>
+    </Modal>
   );
   const cancelCapturedDrag = (reason: string) => {
     if (dragPointer.current === null) return;
@@ -588,7 +585,28 @@ export default function App() {
       </main>
     );
   return (
-    <main className="note" data-motion={livePresentation ? "live" : "still"}>
+    <main
+      className="note"
+      data-motion={livePresentation ? "live" : "still"}
+      onPointerDownCapture={(event) => {
+        press.current = (event.target as Element).closest(".timeline-row, .artifact-row")
+          ? { x: event.clientX, y: event.clientY }
+          : null;
+      }}
+      onClickCapture={(event) => {
+        // Chromium also dispatches clicks after dragging text inside a button/summary.
+        const start = press.current;
+        press.current = null;
+        if (
+          start &&
+          event.detail &&
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
       <header className="titlebar">
         <div className="heading">
           <span className="brand-mark">
@@ -837,7 +855,7 @@ export default function App() {
                                 : a.shared
                                   ? "已分享"
                                   : "尚未分享"}{" "}
-                              · {relativeTime(a.time, time)} · {a.summary}
+                              · {relativeTime(a.time, time)} · <span className="copyable">{a.summary}</span>
                             </small>
                           </div>
                           <Icon name="arrow" />

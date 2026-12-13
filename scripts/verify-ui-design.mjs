@@ -31,7 +31,7 @@ try {
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(3000);
   await page.addInitScript(
-    ({ events, brand }) => {
+    ({ events, brand, handoff }) => {
       window.bridge = {
         subscribe(fn) {
           window.update = fn;
@@ -45,19 +45,72 @@ try {
           replay: false,
           transitioning: false,
         }),
-        request: async () => ({
-          codex: { available: true },
-          kimi: { available: true },
-          cursor: { available: false },
-          dsh: { available: true },
-        }),
+        request: async (method) =>
+          method === "readRef"
+            ? handoff
+            : {
+                codex: { available: true },
+                kimi: { available: true },
+                cursor: { available: false },
+                dsh: { available: true },
+              },
         dockPreview: async () => {},
       };
     },
-    { events, brand },
+    {
+      events,
+      brand,
+      handoff: readFileSync(join(projectRoot, "fixtures/handoff.json"), "utf8"),
+    },
   );
   await page.goto(pathToFileURL(join(projectRoot, "dist/ui/index.html")).href);
   const by = (selector) => page.locator(selector);
+  // Exercise actual pointer selection and the copy event without writing the OS clipboard.
+  await page.evaluate(() => {
+    document.addEventListener("copy", (event) => {
+      window.copied = window.getSelection().toString();
+      event.preventDefault();
+    });
+  });
+  async function selectText(selector, selectable = true) {
+    const element = by(selector).first();
+    await element.scrollIntoViewIfNeeded();
+    const { x, y, end } = await element.evaluate((el) => {
+      window.getSelection().removeAllRanges();
+      window.copied = null;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const line = Array.from(range.getClientRects()).find(
+        (rect) =>
+          rect.width >= 16 &&
+          el.contains(
+            document.elementFromPoint(rect.x + 1, rect.y + rect.height / 2),
+          ),
+      );
+      if (!line) throw new Error("No visible text line in " + el.className);
+      return {
+        x: line.left + 1,
+        y: line.top + line.height / 2,
+        end: line.left + Math.min(96, line.width - 1),
+      };
+    });
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(end, y, { steps: 8 });
+    await page.mouse.up();
+    const selection = await page.evaluate(() =>
+      window.getSelection().toString(),
+    );
+    assert.equal(Boolean(selection.trim()), selectable, selector);
+    if (selectable) {
+      await page.keyboard.press("Control+c");
+      assert.equal(
+        await page.evaluate(() => window.copied),
+        selection,
+        selector,
+      );
+    }
+  }
   const shot = async (name) => {
     await page.evaluate(() => document.fonts.ready);
     await page.waitForTimeout(180);
@@ -74,8 +127,14 @@ try {
   await by(".message-chip").first().waitFor();
   await page.waitForTimeout(360);
   await shot("note");
+  await selectText(".collaboration-title", false);
+  assert.equal(
+    await by(".brand-image").evaluate((img) => img.draggable),
+    false,
+  );
   await by(".message-chip").first().click();
   await shot("message");
+  await selectText(".message-popover[data-open=true] .message-popover-body");
   await by(".message-chip").first().click();
   await by(".message-popover[data-open=true]").waitFor({ state: "hidden" });
   await by(".settings-toggle").click();
@@ -100,6 +159,8 @@ try {
   await by("[data-group='0']").hover();
   await by(".submenu input").waitFor();
   await by(".submenu input").fill("95");
+  await page.keyboard.press("ArrowRight");
+  await by(".submenu input:focus").waitFor();
   await page.keyboard.press("Enter");
   assert.equal(
     await page.evaluate(() => localStorage.getItem("ab.avatarLongSeconds")),
@@ -118,6 +179,12 @@ try {
   await by(".new-button").click();
   await page.waitForTimeout(280);
   await shot("compose");
+  await by(".create-dialog textarea:focus").waitFor();
+  await page.keyboard.insertText("selection test");
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText("new");
+  assert.equal(await by(".create-dialog textarea").inputValue(), "new");
+  await by(".create-dialog textarea").fill("");
   assert.ok(
     await by(".execution-settings summary").evaluate((el) => {
       const region = el.closest(".fields").getBoundingClientRect();
@@ -131,11 +198,28 @@ try {
   await by(".fields").evaluate((el) => (el.scrollTop = el.scrollHeight));
   await shot("models");
   await page.keyboard.press("Escape");
+  await by(".new-button:focus").waitFor();
   await by(".delivery-actions button").last().click();
   await shot("timeline");
+  await selectText(".timeline-heading b", false);
+  await selectText(".timeline-excerpt");
+  assert.equal(await by(".timeline-entry[open]").count(), 0);
+  await by(".timeline-heading").first().click();
+  await selectText(".timeline-content pre");
+  await by(".timeline-actions button").last().click();
+  await selectText(".message-original");
+  await selectText(".command-card code");
+  await selectText(".detail-body .metadata", false);
   await page.keyboard.press("Escape");
   await by(".stop-action").click();
   await shot("stop");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  assert.equal(
+    await by(".stop-dialog :focus").count(),
+    1,
+    "Focus escaped dialog",
+  );
   await page.keyboard.press("Escape");
   const update = (data) => page.evaluate((data) => window.update(data), data);
   await update({ type: "events", events: events.slice(8, 14) });
@@ -144,6 +228,14 @@ try {
   await shot("narrow");
   await page.setViewportSize({ width: 900, height: 680 });
   await shot("wide");
+  await selectText(".artifact-row b");
+  assert.equal(await by(".details[data-open=true]").count(), 0);
+  await by(".artifact-row").first().click();
+  await selectText(".file-card code");
+  await selectText(".file-card p");
+  await selectText(".file-card small .copyable");
+  await selectText(".file-card .metadata", false);
+  await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 420, height: 480 });
   const participants = ["cursor", "antigravity", "user"].map((agent, i) => ({
     ...events[8],
@@ -154,6 +246,18 @@ try {
   await update({ type: "events", events: participants });
   await by(".n6").waitFor();
   await shot("six");
+  await update({
+    type: "events",
+    events: events.slice(14).map((event) => ({
+      ...event,
+      seq: event.seq + participants.length,
+    })),
+  });
+  await by(".handoff .secondary-button").click();
+  await selectText(".detail-handoff p");
+  await selectText(".detail-handoff pre");
+  await shot("handoff");
+  await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 520, height: 500 });
   await update({
     type: "bootstrap",

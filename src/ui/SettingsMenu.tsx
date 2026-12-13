@@ -108,7 +108,9 @@ export function SettingsMenu({
     const child = submenu.current?.contains(e.target as Node);
     const rows = parents();
     const index = rows.indexOf(e.target as HTMLButtonElement);
-    if (e.key === "Escape" || (child && e.key === "ArrowRight")) {
+    if (e.nativeEvent.isComposing) return;
+    const editing = e.target instanceof HTMLInputElement;
+    if (e.key === "Escape" || (child && e.key === "ArrowRight" && !editing)) {
       if (active !== null) {
         rows[active].focus();
         show(null);
@@ -120,7 +122,7 @@ export function SettingsMenu({
       enter(index);
     } else if (
       ["ArrowUp", "ArrowDown"].includes(e.key) &&
-      !(e.target instanceof HTMLInputElement)
+      !editing
     ) {
       const items = child
         ? Array.from(submenu.current!.querySelectorAll("button"))

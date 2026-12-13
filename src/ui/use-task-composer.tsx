@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import { workerKinds } from "../bridge/agents.mjs";
 import { desktopRequests } from "../desktop/request-contract.mjs";
+import { Modal } from "./Modal";
 import { Icon } from "./Icon";
 import { AgentAvatar } from "./AgentAvatar";
 import {
@@ -231,12 +232,9 @@ export function useTaskComposer({
     });
   }
   const dialog = form && (
-    <div className="scrim">
+    <Modal titleId="create-title" onDismiss={dismiss}>
       <form
         className="dialog create-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="create-title"
         onSubmit={(e) => {
           e.preventDefault();
           void submitDraft();
@@ -298,7 +296,7 @@ export function useTaskComposer({
             <textarea
               required
               readOnly={busy || Boolean(form.retry_task || firstDispatch)}
-              autoFocus
+              data-initial-focus
               value={form.goal}
               onChange={(e) => setForm({ ...form, goal: e.target.value })}
             />
@@ -425,7 +423,7 @@ export function useTaskComposer({
           </button>
         </div>
       </form>
-    </div>
+    </Modal>
   );
   return { dialog, dismiss, openNew, addTask, retryTask };
 }

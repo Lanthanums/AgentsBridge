@@ -22,6 +22,28 @@ body {
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
+img,
+svg {
+  -webkit-user-drag: none;
+}
+/* Select the content itself, never a whole panel and its controls. */
+input:not([type="checkbox"]),
+textarea,
+.message-popover-body,
+.message-original,
+.timeline-excerpt,
+.detail-body :is(pre, code),
+.detail-handoff > p,
+.file-card > :is(h3, p),
+.artifact-row b,
+.handoff p,
+.error-notice > span,
+.inline-error > span,
+.review-note strong,
+.copyable {
+  user-select: text;
+  cursor: text;
+}
 .window-transitioning #root {
   pointer-events: none;
 }
@@ -184,6 +206,9 @@ footer,
   padding: 16px var(--gutter) 8px;
   -webkit-app-region: drag;
   gap: 12px;
+}
+.note:has(.scrim[open]) .titlebar {
+  -webkit-app-region: no-drag;
 }
 .brand-mark,
 .brand-image {
@@ -462,7 +487,6 @@ footer {
   max-height: 72px;
   overflow: auto;
   justify-content: space-between;
-  user-select: text;
 }
 .note > .error-notice,
 .details > .error-notice {

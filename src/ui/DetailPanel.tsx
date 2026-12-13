@@ -317,9 +317,9 @@ export function DetailPanel({
                 {c.participants[panel.value.agent].execution && (
                   <p>
                     模型设置：
-                    {JSON.stringify(
-                      c.participants[panel.value.agent].execution.applied,
-                    )}
+                    <span className="copyable">
+                      {JSON.stringify(c.participants[panel.value.agent].execution.applied)}
+                    </span>
                   </p>
                 )}
               </>
@@ -451,8 +451,8 @@ function FileCard({ a, action, accepted, approve }: any) {
       <h3>{fileName(a.path)}</h3>
       <p>{a.summary}</p>
       <code>{a.path}</code>
-      <small>SHA-256 · {a.sha256}</small>
-      <small>来源任务 · {a.source_task}</small>
+      <small>SHA-256 · <span className="copyable">{a.sha256}</span></small>
+      <small>来源任务 · <span className="copyable">{a.source_task}</span></small>
       {accepted && <small>此版本已验收</small>}
       <div>
         <button

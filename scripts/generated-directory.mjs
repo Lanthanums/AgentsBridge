@@ -15,6 +15,24 @@ import {
   resolve,
 } from "node:path";
 
+// A Windows file watcher can briefly hold the directory just moved aside.
+// Retry the rename only while the destination remains vacant, including rollback.
+function publishDirectory(source, destination) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return renameSync(source, destination);
+    } catch (error) {
+      if (
+        process.platform !== "win32" ||
+        !["EPERM", "EBUSY", "EACCES"].includes(error.code) ||
+        attempt >= 5 ||
+        lstatSync(destination, { throwIfNoEntry: false })
+      ) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 32 * 2 ** attempt);
+    }
+  }
+}
+
 export function replaceGeneratedDirectory(root, path, populate) {
   const workspace = realpathSync(root);
   const inside = (candidate) => {
@@ -41,11 +59,11 @@ export function replaceGeneratedDirectory(root, path, populate) {
       throw new Error(`Expected a generated directory: ${target}`);
     if (current) renameSync(target, previous);
     try {
-      renameSync(next, target);
+      publishDirectory(next, target);
     } catch (error) {
       if (current) {
         try {
-          renameSync(previous, target);
+          publishDirectory(previous, target);
         } catch (rollbackError) {
           keepPrevious = true;
           throw new AggregateError(

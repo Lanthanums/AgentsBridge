@@ -1,6 +1,16 @@
-.scrim {
-  position: absolute;
+.scrim::backdrop {
+  background: transparent;
+}
+.scrim[open] {
+  position: fixed;
   inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  color: inherit;
   display: grid;
   place-items: center;
   background: var(--overlay);
@@ -223,7 +233,6 @@ details:not([open]) > summary > .icon,
   min-height: 0;
   padding: 8px var(--gutter) 28px;
   overflow: auto;
-  user-select: text;
   overflow-wrap: anywhere;
   line-height: 24px;
 }
@@ -319,10 +328,7 @@ details:not([open]) > summary > .icon,
   color: var(--muted);
 }
 @media (max-height: 540px) {
-  .create-dialog:has(.participant-field) {
-  height: min(100%, 640px);
-}
-.create-dialog .fields {
+  .create-dialog .fields {
     gap: 12px;
   }
   .fields > label:has(> .path-input) {
