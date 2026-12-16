@@ -19,6 +19,11 @@ import {
 } from "./model.mjs";
 import { captureCommandRead, commitCommandPage, projectCommandPage, projectLiveCommands, updateCommandPage } from "./command-pages.mjs";
 
+// Only loaded if an agent doesn't have bundled SVG art.
+const fallbackIcons = Object.fromEntries(
+  ["codex", "dsh", "kimi", "cursor"].map((agent) => [agent, `../../assets/icons/${agent}.png`]),
+);
+
 type CommandPage = {
   oldest?: number;
   has_older?: boolean;
@@ -72,7 +77,7 @@ export function useCollaborationFeed(
   }));
   const { model, selected } = view;
   const [meta, setMeta] = useState<any>({
-    icons: {},
+    icons: fallbackIcons,
     connected: false,
     replay: false,
     floating: false,
@@ -113,7 +118,7 @@ export function useCollaborationFeed(
             commandPage: sameLiveCollaboration ? current.commandPage : null,
           };
         });
-        setMeta(s);
+        setMeta({ ...s, icons: s.icons ?? fallbackIcons });
         pending.splice(0).forEach(receive);
       } else if (snapshotSeq === null) {
         pending.push(s);

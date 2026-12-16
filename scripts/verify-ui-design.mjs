@@ -14,9 +14,6 @@ const events = readFileSync(
   .trim()
   .split("\n")
   .map(JSON.parse);
-const brand =
-  "data:image/png;base64," +
-  readFileSync(join(projectRoot, "assets/app-icon.png")).toString("base64");
 const browser = await chromium.launch({
   executablePath: chromium.executablePath(),
 });
@@ -31,7 +28,7 @@ try {
   page.on("pageerror", (e) => errors.push(e.message));
   page.setDefaultTimeout(3000);
   await page.addInitScript(
-    ({ events, brand, handoff }) => {
+    ({ events, handoff }) => {
       window.bridge = {
         subscribe(fn) {
           window.update = fn;
@@ -40,7 +37,6 @@ try {
         snapshot: async () => ({
           type: "bootstrap",
           events: events.slice(0, 8),
-          icons: { brand },
           connected: true,
           replay: false,
           transitioning: false,
@@ -59,7 +55,6 @@ try {
     },
     {
       events,
-      brand,
       handoff: readFileSync(join(projectRoot, "fixtures/handoff.json"), "utf8"),
     },
   );
@@ -132,6 +127,12 @@ try {
     await by(".brand-image").evaluate((img) => img.draggable),
     false,
   );
+  assert.ok(await by(".brand-image").evaluate((img) =>
+    img.naturalWidth === 1024 &&
+    img.src.endsWith("/assets/app-icon.png") &&
+    getComputedStyle(img).filter === "none",
+  ));
+  assert.equal(await by(".live-tag").evaluate((el) => getComputedStyle(el).webkitAppRegion), "none");
   await by(".message-chip").first().click();
   await shot("message");
   await selectText(".message-popover[data-open=true] .message-popover-body");
@@ -197,6 +198,12 @@ try {
   await page.waitForTimeout(640);
   await by(".fields").evaluate((el) => (el.scrollTop = el.scrollHeight));
   await shot("models");
+  const model = by(".execution-agent select").first();
+  await model.click();
+  await by(".execution-agent select:open").waitFor();
+  await shot("model-picker");
+  await page.keyboard.press("Escape");
+  await by(".create-dialog").waitFor();
   await page.keyboard.press("Escape");
   await by(".new-button:focus").waitFor();
   await by(".delivery-actions button").last().click();
@@ -213,6 +220,7 @@ try {
   await page.keyboard.press("Escape");
   await by(".stop-action").click();
   await shot("stop");
+  assert.equal(await by(".stop-action svg, .solid-danger svg").count(), 0);
   await page.keyboard.press("Tab");
   await page.keyboard.press("Tab");
   assert.equal(
@@ -262,10 +270,44 @@ try {
   await update({
     type: "bootstrap",
     events: [],
-    icons: { brand },
     connected: true,
   });
   await shot("empty");
+  const rounds = Array.from({ length: 25 }, (_, i) => ({
+    ...events[0],
+    id: "item-" + i,
+    collab_id: "choice-" + i,
+    seq: i + 1,
+    data: { title: i === 24 ? "示例项目布局测试" :
+      "Demo 示例项目 " + (101 + i) + " · 组件预览" + (i % 3 ? "" : " · 配置与历史记录的完整性检查") },
+  }));
+  await update({ type: "bootstrap", events: rounds, connected: true, replay: true });
+  const history = by(".history-picker select");
+  await history.waitFor();
+  assert.equal(await by(".history-picker").getByRole("button").count(), 0);
+  for (const [width, colorScheme] of [[420, "dark"], [564, "light"]]) {
+    await page.setViewportSize({ width, height: 500 });
+    await page.emulateMedia({ colorScheme });
+    await history.click();
+    await by(".history-picker select:open").waitFor();
+    await shot("history-" + colorScheme);
+    assert.ok(await history.evaluate((select) => {
+      const row = select.selectedOptions[0].getBoundingClientRect();
+      return getComputedStyle(select).appearance === "base-select" &&
+        row.left > 0 && row.right < innerWidth && row.top > 0 && row.bottom < innerHeight;
+    }));
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Escape");
+    assert.equal(await history.inputValue(), "choice-24");
+    await history.click();
+    await by('option[value="choice-23"]').click();
+    assert.equal(await history.inputValue(), "choice-23");
+    assert.equal(await history.evaluate((el) => getComputedStyle(el).outlineStyle), "none");
+    await history.click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    assert.equal(await history.inputValue(), "choice-24");
+  }
 } finally {
   await browser.close();
 }

@@ -1,0 +1,82 @@
+/* Render the popup in Chromium's top layer, including inside modal dialogs.
+   The select still owns its accessible value, form validation and keyboard input. */
+select,
+select::picker(select) {
+  appearance: base-select;
+}
+select {
+  align-items: center;
+  gap: 8px;
+}
+select::picker-icon {
+  color: var(--muted);
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+  margin-left: auto;
+}
+select::picker(select) {
+  box-sizing: border-box;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  box-shadow: var(--shadow);
+  border-radius: 16px;
+  padding: 6px;
+  margin-block: 6px;
+  min-width: anchor-size(width);
+  width: max-content;
+  max-width: calc(100vw - 40px);
+  /* Keep the top and bottom rows whole at the supported window sizes. */
+  max-height: calc(round(down, min(360px, 60vh), 36px) + 14px);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+select option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 10px;
+  min-height: 36px;
+  padding: 8px 10px;
+  font: 400 14px/20px var(--font-ui);
+  color: var(--text);
+  background: transparent;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+select option::checkmark {
+  order: 1;
+  color: var(--accent);
+  margin-left: auto;
+  flex: none;
+}
+select option:checked {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+select option:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+select option:enabled:hover,
+select option:focus-visible {
+  background: var(--surface-3);
+}
+select option:focus-visible {
+  outline: none;
+  box-shadow: inset 3px 0 var(--accent);
+}
+select:focus:not(:focus-visible) {
+  outline: none;
+}
+select:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}

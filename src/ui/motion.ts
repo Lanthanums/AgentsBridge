@@ -50,8 +50,9 @@ export function useViewMotion(
     track();
     const reduced = reducedMotion();
     const snap = view === "ball" && committed.current?.view !== "ball";
-    const surfaceAnimation =
-      !committed.current || reduced
+    const surfaceAnimation = !committed.current
+      ? undefined
+      : reduced
         ? surface.animate([{ opacity: 0.5 }, { opacity: 1 }], motion("fast"))
         : surface.animate(
             snap
@@ -100,7 +101,7 @@ export function useViewMotion(
     return () => {
       resize.disconnect();
       document.removeEventListener("scroll", track, true);
-      surfaceAnimation.cancel();
+      surfaceAnimation?.cancel();
       shared?.cancel();
     };
     // Mode metadata can arrive before the native geometry commits.

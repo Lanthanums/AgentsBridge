@@ -1,36 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="surface" x1="28" y1="20" x2="226" y2="238" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#6677EE"/>
-      <stop offset="0.52" stop-color="#5B5FD8"/>
-      <stop offset="1" stop-color="#7547B8"/>
+    <linearGradient id="blue" x1="128" y1="4" x2="128" y2="252" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#419BFA"/>
+      <stop offset="1" stop-color="#2255CE"/>
     </linearGradient>
-    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="translate(62 38) rotate(52) scale(224)">
-      <stop stop-color="#FFFFFF" stop-opacity="0.24"/>
-      <stop offset="0.62" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="nodes" x1="72" y1="62" x2="184" y2="194" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#6879ED"/>
-      <stop offset="1" stop-color="#704BBD"/>
-    </linearGradient>
-    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
-      <feDropShadow dx="0" dy="5" stdDeviation="5" flood-color="#281957" flood-opacity="0.24"/>
-    </filter>
   </defs>
-  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#surface)"/>
-  <rect x="6" y="6" width="244" height="244" rx="58" fill="url(#glow)"/>
-  <rect x="7" y="7" width="242" height="242" rx="57" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2"/>
-  <path d="M68 68L188 188M188 68L68 188" fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="15" stroke-linecap="round"/>
-  <g filter="url(#shadow)">
-    <circle cx="68" cy="68" r="23" fill="#FFFFFF"/>
-    <circle cx="188" cy="68" r="23" fill="#FFFFFF"/>
-    <circle cx="68" cy="188" r="23" fill="#FFFFFF"/>
-    <circle cx="188" cy="188" r="23" fill="#FFFFFF"/>
+  <path fill="url(#blue)" d="M91 6h74c32 0 47 2 60 11 7 5 12 10 17 19 6 12 8 26 8 55v74c0 32-2 47-11 60-5 7-10 12-19 17-12 6-26 8-55 8H91c-32 0-47-2-60-11-7-5-12-10-17-19-6-12-8-26-8-55V91c0-32 2-47 11-60 5-7 10-12 19-17C48 8 62 6 91 6Z"/>
+  <g fill="none" stroke-width="26" stroke-linecap="round">
+    <path stroke="#86F4E5" d="M51 164v-23a49 49 0 0 1 98 0v23"/>
+    <path stroke="#FFF" d="M107 164v-23a49 49 0 0 1 98 0v23"/>
   </g>
-  <circle cx="68" cy="68" r="9" fill="url(#nodes)"/>
-  <circle cx="188" cy="68" r="9" fill="url(#nodes)"/>
-  <circle cx="68" cy="188" r="9" fill="url(#nodes)"/>
-  <circle cx="188" cy="188" r="9" fill="url(#nodes)"/>
-  <circle cx="128" cy="128" r="10" fill="#FFFFFF"/>
-  <circle cx="128" cy="128" r="4" fill="#6570DF"/>
 </svg>

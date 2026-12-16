@@ -1,6 +1,7 @@
 @import "./graph.css";
 @import "./panels.css";
 @import "./compact.css";
+@import "./choices.css";
 
 * {
   box-sizing: border-box;
@@ -216,9 +217,6 @@ footer,
   height: 24px;
   display: block;
 }
-.brand-image {
-  filter: grayscale(1);
-}
 .connection-status {
   white-space: nowrap;
   overflow: hidden;
@@ -232,11 +230,17 @@ footer,
   border-radius: 8px;
   color: transparent;
   background: var(--accent);
-  -webkit-app-region: no-drag;
 }
 .window-controls {
   gap: 4px;
   margin-left: auto;
+}
+/* Limit the title bar's non-draggable regions to the three visible controls. */
+.titlebar .window-controls {
+  gap: 6px;
+}
+.titlebar .icon-button {
+  padding-inline: 2px;
 }
 .contextbar {
   padding: 16px var(--gutter) 8px;
@@ -272,7 +276,7 @@ footer,
   line-height: 24px;
 }
 .collaboration-title,
-.history-picker select,
+.history-picker .choice-title,
 .artifact-row b,
 .artifact-row small,
 .handoff p,
@@ -287,19 +291,46 @@ footer,
 }
 .history-picker select {
   font: inherit;
-  appearance: none;
   width: 100%;
+  min-width: 0;
   border: 0;
+  border-radius: 10px;
   background: transparent;
   padding: 8px 32px 8px 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.history-picker select:hover {
+.history-picker .history-value {
+  font: inherit;
+  color: inherit;
+  background: none;
+  padding: 0;
+  min-width: 0;
+  width: 100%;
+  text-align: left;
+}
+.history-picker select:is(:hover, :open, :focus-visible) {
   color: var(--accent);
 }
-.history-picker option {
-  font-size: 14px;
-  background: var(--surface-2);
-  color: var(--text);
+.history-picker select:focus-visible {
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+.history-picker select::picker-icon {
+  display: none;
+}
+.history-picker select::picker(select) {
+  width: min(440px, 100vw - 2 * var(--gutter));
+}
+.choice-title {
+  min-width: 0;
+  flex: 1;
+}
+.choice-state {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
 }
 .picker-arrow {
   position: absolute;
@@ -408,6 +439,7 @@ footer,
 }
 .stop-action {
   color: var(--muted);
+  min-height: 32px;
   padding: 4px 8px;
 }
 footer {

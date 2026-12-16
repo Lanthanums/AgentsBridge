@@ -38,11 +38,9 @@ const api = window.bridge;
 const isVisible = () =>
   !document.hidden &&
   !document.documentElement.hasAttribute("data-native-hidden");
-function BrandIcon({ icons }: any) {
-  return icons.brand ? (
-    <img draggable={false} className="brand-image" src={icons.brand} alt="AgentsBridge" />
-  ) : (
-    <Icon name="brand" />
+function BrandIcon() {
+  return (
+    <img draggable={false} className="brand-image" src="../../assets/app-icon.png" alt="AgentsBridge" />
   );
 }
 export default function App() {
@@ -268,6 +266,7 @@ export default function App() {
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.isComposing && !e.defaultPrevented) {
+        if (document.querySelector("select:open")) return;
         setStopConfirm(false);
         detailContent.select(null);
         setOpenMessage(null);
@@ -356,7 +355,6 @@ export default function App() {
             返回
           </button>
           <button className="solid-danger" disabled={busy} onClick={stop}>
-            <Icon name="stop" />
             确认停止
           </button>
         </div>
@@ -472,7 +470,7 @@ export default function App() {
                 pulse={agentCue(leader)}
               />
             ) : (
-              <BrandIcon icons={meta.icons} />
+              <BrandIcon />
             )}
             {pendingCount > 0 && (
               <span className="dock-count" title={`${pendingCount} 项待处理`}>
@@ -524,7 +522,7 @@ export default function App() {
             </span>
           ) : (
             <span className="floater-brand">
-              <BrandIcon icons={meta.icons} />
+              <BrandIcon />
             </span>
           )}
           <div>
@@ -610,7 +608,7 @@ export default function App() {
       <header className="titlebar">
         <div className="heading">
           <span className="brand-mark">
-            <BrandIcon icons={meta.icons} />
+            <BrandIcon />
           </span>
           <h1>AgentsBridge</h1>
         </div>
@@ -659,11 +657,15 @@ export default function App() {
                 value={current || ""}
                 onChange={(e) => setSelected(e.target.value)}
               >
+                <button type="button" className="history-value" aria-hidden="true" tabIndex={-1}>
+                  <span className="choice-title">{c.title}</span>
+                </button>
                 {model.order.map((id: string) => (
-                  <option key={id} value={id}>
-                    {model.collaborations[id].title}
-                    {id !== current &&
-                      " · " + stateLabel[model.collaborations[id].state]}
+                  <option key={id} value={id} title={model.collaborations[id].title}>
+                    <span className="choice-title">{model.collaborations[id].title}</span>
+                    {id !== current && (
+                      <span className="choice-state">{stateLabel[model.collaborations[id].state]}</span>
+                    )}
                   </option>
                 ))}
               </select>
@@ -1015,8 +1017,7 @@ export default function App() {
                 aria-label="停止合作"
                 onClick={() => setStopConfirm(true)}
               >
-                <Icon name="stop" />
-                <span>停止</span>
+                停止
               </button>
             </div>
           )}

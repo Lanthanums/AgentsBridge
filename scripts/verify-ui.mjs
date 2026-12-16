@@ -341,6 +341,7 @@ async function verifyReplay(app, page, home) {
     return (
       brand?.complete &&
       brand.naturalWidth >= 512 &&
+      getComputedStyle(brand).filter === "none" &&
       document.querySelectorAll(".canvas .avatar-art [data-part='body']")
         .length === 2
     );
@@ -1170,6 +1171,7 @@ async function verifyPresentation(second, page) {
       const select = el.querySelector("select"),
         arrow = el.querySelector(".picker-arrow");
       return (
+        getComputedStyle(el.querySelector(".history-value .choice-title")).textOverflow !== "ellipsis" ||
         parseFloat(getComputedStyle(select).paddingRight) < 28 ||
         arrow.getBoundingClientRect().right >
           el.getBoundingClientRect().right ||
@@ -1182,7 +1184,26 @@ async function verifyPresentation(second, page) {
       .locator(".contextbar")
       .screenshot({ path: join(output, `history-${width}.png`) });
   }
-  await picker.selectOption("replay-parser");
+  await picker.click();
+  await page.locator(".history-picker select:open").waitFor();
+  const popup = await picker.evaluate((element) => {
+    const selected = element.selectedOptions[0];
+    const rect = selected.getBoundingClientRect();
+    return getComputedStyle(element).appearance === "base-select" &&
+      rect.left >= 0 && rect.right <= innerWidth &&
+      rect.top >= 0 && rect.bottom <= innerHeight &&
+      getComputedStyle(selected).borderRadius !== "0px";
+  });
+  if (!popup) throw new Error("History popup is clipped or has native square corners");
+  await page.screenshot({ path: join(output, "history-open.png") });
+  await page.keyboard.press("Escape");
+  if ((await picker.inputValue()) !== "qa-long-history")
+    throw new Error("Dismissing history changed the active collaboration");
+  await picker.click();
+  await picker.locator('option[value="replay-parser"]').click();
+  if (await picker.evaluate((el) => getComputedStyle(el).outlineStyle !== "none"))
+    throw new Error("Pointer selection left an outline around the history title");
+  checks.push("custom history menu opens, cancels and commits with the pointer");
   checks.push(
     "long Chinese history titles truncate with dedicated arrow space at three widths and selection still works",
   );

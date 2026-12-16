@@ -29,9 +29,23 @@ export async function callEndpoint(ep, method, params = {}, { signal } = {}) {
   if (!r.ok || body.error) throw new Error(body.error || `HTTP ${r.status}`);
   return body.result;
 }
+// On Windows a refused HTTP connection to an old endpoint can outlive the
+// renderer startup. Skip only a confirmed dead local PID. The pipe lock still
+// arbitrates launches, including a peer starting before it publishes its URL.
+function processExited(pid) {
+  if (process.platform !== "win32" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
 async function probeBridge(timeout, pinnedEndpoint) {
   try {
     const descriptor = pinnedEndpoint ?? endpoint();
+    if (processExited(descriptor.pid)) return null;
     const status = await callEndpoint(descriptor, "ping", {}, {
       signal: AbortSignal.timeout(timeout),
     });
@@ -82,8 +96,10 @@ function buildMismatch(expected, actual) {
 async function waitForStartupSlot(previous, expected, reloadError) {
   const until = Date.now() + 9000;
   let replacement;
-  while (Date.now() < until) {
-    await delay(100);
+  // A cold launch can take the vacant slot immediately. Only wait for a
+  // listener that is still shutting down or another client starting it.
+  for (let attempt = 0; Date.now() < until; attempt++) {
+    if (attempt) await delay(100);
     const current = await probeBridge(200);
     if (current?.build === expected) return current.descriptor;
     if (current) {
@@ -138,8 +154,8 @@ async function ensureCurrentBuild() {
   child.unref();
   let observed;
   const until = Date.now() + 15000;
-  while (Date.now() < until) {
-    await delay(100);
+  for (let attempt = 0; Date.now() < until; attempt++) {
+    await delay(attempt < 10 ? 25 : 100);
     const current = await probeBridge(500);
     if (current?.build === expected) return current.descriptor;
     if (launchError) throw launchError;

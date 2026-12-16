@@ -8,8 +8,8 @@ import {
   shell,
 } from "electron";
 import net from "node:net";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { createNativeDragMonitor } from "./native-drag-monitor.mjs";
-import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { ensureBridge } from "#bridge/client.mjs";
 import { loadRuntime } from "#bridge/runtime-descriptor.mjs";
@@ -48,7 +48,6 @@ const presentation = createWindowPresentation();
 let win,
   windowGeometry,
   server,
-  icons = {},
   geometryTransition,
   presentationRevision = 0,
   geometryRecovery,
@@ -85,18 +84,14 @@ const nativeDrag = createNativeDragMonitor({
 });
 const runtime = loadRuntime(projectRoot);
 if (runtime.node) process.env.AGENTSBRIDGE_NODE = runtime.node;
-for (const k of ["codex", "dsh", "kimi", "cursor"]) {
-  const p = join(projectRoot, "assets/icons", k + ".png");
-  if (existsSync(p))
-    icons[k] = "data:image/png;base64," + readFileSync(p).toString("base64");
-}
-const brandPath = join(projectRoot, "assets/app-icon.png");
-if (existsSync(brandPath))
-  icons.brand =
-    "data:image/png;base64," + readFileSync(brandPath).toString("base64");
+// This small transparent window only draws 2D content. On Windows the GPU
+// compositor can hold its first frame well past ready-to-show.
+if (process.platform === "win32" && !app.commandLine.hasSwitch("enable-gpu"))
+  app.disableHardwareAcceleration();
 app.setName("AgentsBridge · 协作便签");
 app.setPath("userData", join(dataHome, "gui"));
-if (!app.requestSingleInstanceLock()) app.quit();
+const primaryInstance = app.requestSingleInstanceLock();
+if (!primaryInstance) app.quit();
 app.on("second-instance", () => {});
 function push(payload) {
   if (windowIsOpen()) win.webContents.send(desktopIpcChannels.update, payload);
@@ -114,7 +109,7 @@ function publishWindowState(type, snapshot = windowSnapshot()) {
 }
 function decorate(update) {
   if (update?.type !== "bootstrap") return update;
-  return { ...update, icons, ...windowSnapshot() };
+  return { ...update, ...windowSnapshot() };
 }
 let desktopBridge;
 const currentBridge = async () => (desktopBridge ??= await ensureBridge());
@@ -500,7 +495,16 @@ async function runWindowAction(action) {
   if (action === "expand") return setFloater(false);
 }
 
+// Start the handshake while Electron initializes the native window. A
+// renderer that joins later gets the current state through requestSnapshot.
+if (primaryInstance) {
+  session.start();
+  // Let the pending pipe probe run before Electron enters native initialization.
+  // Never wait for the daemon or history to be ready to create the window.
+  if (!replay && process.platform === "win32") await nextTurn();
+}
 app.whenReady().then(async () => {
+  if (!primaryInstance) return;
   const bounds = clampBounds(
     profile.state.normal || noteSize,
     screen.getAllDisplays().map((d) => d.workArea),
@@ -511,7 +515,7 @@ app.whenReady().then(async () => {
     ...bounds,
     minWidth: noteWindowLimits.minimum[0],
     minHeight: noteWindowLimits.minimum[1],
-    icon: join(projectRoot, "assets/app-icon.png"),
+    icon: join(projectRoot, process.platform === "win32" ? "assets/app-icon.ico" : "assets/app-icon.png"),
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
@@ -616,7 +620,6 @@ app.whenReady().then(async () => {
   });
   screen.on("display-removed", legal);
   screen.on("display-metrics-changed", legal);
-  session.start();
   await win.loadFile(join(projectRoot, "dist/ui/index.html"));
   if (!windowIsOpen()) return;
   win.showInactive();

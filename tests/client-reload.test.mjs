@@ -308,6 +308,28 @@ test("reload preserves the daemon it checked when another client replaces the en
   assert.equal(launch.mock.callCount(), 0);
 });
 
+test("cold startup skips HTTP for a confirmed dead Windows endpoint", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const pid = 987654;
+  publish({ ...old, pid });
+  const kill = process.kill;
+  t.mock.method(process, "kill", (target, signal) => {
+    if (target !== pid) return kill(target, signal);
+    assert.equal(signal, 0);
+    throw Object.assign(new Error("exited"), { code: "ESRCH" });
+  });
+  const launch = fakeLaunch(t, () => publish(next));
+  const probes = [];
+  fakeRpc(t, (url) => {
+    probes.push(url);
+    return { build_id: expected };
+  });
+  await ensureBridge();
+  assert.equal(launch.mock.callCount(), 1);
+  assert.deepEqual(probes, [next.url + "/rpc"]);
+});
+
 test("simultaneous readiness callers share one detached launch", async (t) => {
   publish(old);
   const launch = fakeLaunch(t, () => publish(next));

@@ -6,7 +6,7 @@ import { projectRoot } from "../src/bridge/discover.mjs";
 const svg = readFileSync(join(projectRoot, "assets/app-icon.svg"), "utf8");
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({
-  viewport: { width: 512, height: 512 },
+  viewport: { width: 1024, height: 1024 },
   deviceScaleFactor: 1,
 });
 await page.setContent(
@@ -61,11 +61,15 @@ function createDib(size, rgba) {
       data[target++] = rgba[source + 1];
       data[target++] = rgba[source];
       data[target++] = rgba[source + 3];
+      if (!rgba[source + 3]) {
+        const row = 40 + size * size * 4 + (size - 1 - y) * maskStride;
+        data[row + (x >> 3)] |= 0x80 >> (x & 7);
+      }
     }
   return data;
 }
 
-const sizes = [16, 24, 32, 48, 64, 128, 256];
+const sizes = [16, 20, 24, 32, 40, 48, 64, 80, 96, 128, 256];
 const images = [];
 for (const size of sizes)
   images.push({ size, data: createDib(size, await renderPixels(size)) });
@@ -94,5 +98,5 @@ writeFileSync(
   Buffer.concat([header, directory, ...payloads]),
 );
 console.log(
-  `Generated app-icon.png (512px) and compatible app-icon.ico (${sizes.join(", ")}px)`,
+  `Generated app-icon.png (1024px) and compatible app-icon.ico (${sizes.join(", ")}px)`,
 );
