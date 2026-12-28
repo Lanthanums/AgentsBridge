@@ -1,104 +1,166 @@
 import { EventEmitter } from "node:events";
-import { randomUUID, createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
-import { resolve, isAbsolute, relative } from "node:path";
+import { CollaborationCache } from "./collaboration-cache.mjs";
+import { CollaborationStart, projectRegistered } from "./collaboration-start.mjs";
 import { availableWorkers, createAdapter } from "./adapters/index.mjs";
-import { TaskCommands } from "./task-commands.mjs";
-import { TaskActivity, silenceThresholds, summarizeActivity } from "./task-activity.mjs";
+import { createTaskObserver, WorkerOutputError } from "./task-observer.mjs";
+import { ActivityHistory, TaskActivity, activitySamplesRecorded, activityTick } from "./task-activity.mjs";
+import { asError, errorMessage, isErrorInstance, observeRejection, observeSafely } from "./system-errors.mjs";
 import { TaskOutcomes } from "./task-outcomes.mjs";
-import { TaskOutput } from "./task-output.mjs";
 import {
-  collaborationFromStart,
-  collaborationProjectionEventTypes,
-  projectCollaborationEvent,
-  projectCollaborationLifecycle,
+  chooseCoordinator,
+  coordinatorSelected,
+  decisionRecorded,
+  executionSelected,
 } from "./collaboration-events.mjs";
-import { commandEvents } from "./command-events.mjs";
+import { messageEvents } from "./message-events.mjs";
+import { participantEvents } from "./participant-events.mjs";
+import { TerminalState } from "./terminal-state.mjs";
+import { TaskWaiters } from "./task-waiters.mjs";
 import { TaskScheduler } from "./task-scheduler.mjs";
-import { admittedTaskReceipt, taskAdmissionKey } from "./task-admission.mjs";
-import { WorkerRuntime } from "./worker-runtime.mjs";
+import { assertAdmittedTask, createTaskAdmission } from "./task-admission.mjs";
+import { assertWorkspace, workspaceDirectory } from "./workspace.mjs";
+import { WorkerRuntime, workerLaunchOptions } from "./worker-runtime.mjs";
 import { createDeliverables } from "./deliverables.mjs";
+import { requestReceipt } from "./request-receipt.mjs";
 import { ArtifactOperations } from "./artifact-operations.mjs";
-import { readUntilAborted } from "./abortable-read.mjs";
 import {
   artifactDelivered,
   artifactReviewed,
+  deliveredFile,
+  manifestPublished,
+  pendingManifest,
+  hasArtifactReview,
   latestArtifacts,
+  sameArtifactVersion,
 } from "./artifact-events.mjs";
-import { containsPath } from "./path-containment.mjs";
 import {
   defaultHardTimeoutMs,
   hardTimeouts,
+  isParticipant,
   normalizeExecution,
-  workerKinds,
 } from "./agents.mjs";
 import { schedulerDefaults } from "./config.mjs";
 import { maxCollaborationPageSize } from "./history-paging.mjs";
-import { resolveBudget } from "./budget.mjs";
+import { lastCounter, pendingUsage, usageStarted } from "./attempt-usage.mjs";
 import { BudgetRuntime } from "./budget-runtime.mjs";
+import { reviewEvents } from "./review-events.mjs";
+import { reviewerAssignment, taskPrompt } from "./planning.mjs";
 import {
-  agentProfiles,
-  googleCollaborationRules,
-  normalizeRouting,
-  routeTask,
-} from "./planning.mjs";
-import {
+  canDispatchEpoch,
   canPublishTaskOutcome,
+  collaborationStateChanged,
   collaborationStateFromEvent,
-  collaborationStopped,
+  captureCompletion,
   completionStatus,
+  filesDelivered,
+  handoffFailed,
+  handoffGenerated,
   isTerminalCollaboration,
   needsTerminalRecovery,
   processCleanupFailed,
-  processCleanupUnverified,
-  processesTerminated,
-  projectTerminalOutcome,
 } from "./completion.mjs";
 import {
-  projectTask,
-  storeTask,
+  isTaskId,
+  isTaskMessageType,
   taskById,
   taskCompletionReported,
   taskEndedByEvent,
+  taskEvents,
   taskInFlight,
 } from "./task-events.mjs";
-const now = () => Date.now();
-const validParticipant = (agent) =>
-  agent === "reviewer" || workerKinds.includes(agent);
+/** @param {Pick<Resident, "id">} collaboration @param {string} agent */
+const workerKey = (collaboration, agent) => `${collaboration.id}:${agent}`;
+/** @param {PromiseSettledResult<void>[]} results */
 const rejectionReasons = (results) => results
   .filter((result) => result.status === "rejected")
-  .map((result) => result.reason);
+  .map((result) => asError(result.reason, "PROCESS_TREE_TERMINATION_UNCONFIRMED"));
 
-class WorkerOutputError extends Error {
-  constructor(cause) {
-    super(cause.message, { cause });
-  }
-}
+/**
+ * @typedef {import("./collaboration-cache.mjs").Resident} Resident
+ * @typedef {{collab_id: string, summary?: string, epoch?: number,
+ *   artifacts?: readonly import("../projection").ContentIdentity[]}} CompletionRequest
+ * @typedef {{collab_id: string, epoch?: number, text: string}} ReportRequest
+ * @typedef {{state: string, task_id: TaskId, reported: true}} TaskReport
+ * @typedef {{state: string, review_id?: string}} ReviewReceipt
+ * @typedef {import("../projection").ReviewDecision} ReviewDecision
+ * @typedef {Omit<ReviewDecision, "artifact_ids"> & {collab_id: string, accept: boolean, epoch?: number}} ReviewRequest
+ * @typedef {{state: string, settling?: boolean}} ReviewResult
+ * @typedef {import("./agents.mjs").ParticipantKind} ParticipantKind
+ * @typedef {import("../projection").TaskId} TaskId
+ * @typedef {import("../projection").ScheduledTask} ScheduledTask
+ * @typedef {Parameters<typeof createTaskObserver>[0]["record"]} RecordOutput
+ * @typedef {{readonly task: ScheduledTask, readonly runtime: WorkerRuntime,
+ *   turn: {activity: TaskActivity, observer: ReturnType<typeof createTaskObserver>} | null,
+ *   retirement: Promise<void> | null, cleanupFailure: Error | null}} WorkerSlot
+ * @typedef {Partial<import("./config.mjs").SchedulerSettings> & {
+ *   hardMs?: Readonly<Partial<Record<ParticipantKind, number>>>,
+ *   workers?: import("./task-admission.mjs").Dependencies["workers"],
+ *   factory?: (agent: ParticipantKind, options: {cwd: string}) => import("./worker-runtime.mjs").WorkerAdapter,
+ *   issueWorkerEndpoint?: import("./worker-runtime.mjs").IssueWorkerEndpoint,
+ *   ui?: (c: Resident) => unknown, onBackgroundError?: (error: unknown) => unknown
+ * }} EngineOptions
+ * @typedef {import("./event-envelope.mjs").JournalEvent} JournalEvent
+ * @typedef {import("./event-envelope.mjs").WrittenEvent} WrittenEvent
+ * @typedef {import("./event-envelope.mjs").EventOptions} EventOptions
+ * @typedef {import("./event-envelope.mjs").EventOwner} EventOwner
+ * @typedef {import("./history-paging.mjs").DirectoryQuery} DirectoryQuery
+ * @typedef {Parameters<typeof createDeliverables>[0] & import("./task-admission.mjs").Dependencies["journal"] &
+ *   import("./collaboration-cache.mjs").History & {
+ *   readonly writable: boolean, readonly lastSeq: number, assertWritable(): void,
+ *   append(type: string, owner: EventOwner, data?: Record<string, unknown>,
+ *     options?: import("./event-envelope.mjs").AppendOptions): JournalEvent,
+ *   collaborations(query?: DirectoryQuery): import("../projection").DirectoryResult,
+ *   recoveryCandidates(): Iterable<string | null>,
+ *   liveCollaborations(): Iterable<string | null>,
+ *   blob(value: unknown, suffix?: "json" | "jsonl"): import("../projection").ContentIdentity
+ * }} EngineJournal
+ */
 
+// Only this error combines two stages in one public diagnostic.
+class TurnCleanupError extends Error {}
+
+/** @extends {EventEmitter<{event: [WrittenEvent], collaborationTerminal: [string]}>} */
 export class Engine extends EventEmitter {
+  #journal;
+  /** @type {(error: unknown) => void} */
+  #reportError;
+  #creation;
+  #residents;
   #scheduler;
+  #activityHistory = new ActivityHistory();
   #budget;
   #taskOutcomes;
   #deliverables;
+  /** @type {Map<string, {delivery: string, after: number}>} */
+  #manifestRepairs = new Map();
   #adapterFactory;
-  #admittingCollaboration;
-  #registeringProjects = new Set();
-  #startingCollaborations = 0;
+  #issueWorkerEndpoint;
+  #openWindow;
+  #timer;
+  #admission;
+  /** @type {"cancel" | "preserve" | undefined} */
   #shutdownMode;
-  #upstreamReadLifetime = new AbortController();
+  #cancelling = () => this.#shutdownMode === "cancel";
+  /** @type {Set<string>} */
   #submittingReviewerRequests = new Set();
   #artifactOperations = new ArtifactOperations();
+  /** @type {Set<Promise<ReviewResult | void>>} */
   #settlingReviewers = new Set();
+  /** @type {Set<string>} */
   #publishingReviews = new Set();
+  /** @type {Map<string, WorkerSlot>} */
   #workerSlots = new Map();
-  #taskWaiters = new Map();
-  #terminalFallbacks = new Map();
+  #taskWaiters;
+  #terminal;
+  /** @type {Map<string, Promise<Error[]>>} */
   #collaborationCleanups = new Map();
 
+  /** @param {EngineJournal} journal @param {EngineOptions} [options] */
   constructor(
     journal,
     {
       factory = createAdapter,
+      issueWorkerEndpoint,
       workers = availableWorkers,
       maxConcurrent = schedulerDefaults.maxConcurrent,
       queueLimit = schedulerDefaults.queueLimit,
@@ -110,34 +172,78 @@ export class Engine extends EventEmitter {
     } = {},
   ) {
     super();
-    this.log = journal;
+    this.#journal = journal;
     this.#budget = new BudgetRuntime({
       getCollaboration: (id) => this.get(id),
-      record: (collaboration, type, data, options) => this.record(collaboration, type, data, options),
+      record: this.#publish,
       assertLive: (collaboration, epoch) => this.assertLive(collaboration, epoch),
     });
     this.#taskOutcomes = new TaskOutcomes({
-      record: (collaboration, type, data, options) => this.record(collaboration, type, data, options),
-      blob: (text) => this.log.blob(text),
+      cancelling: this.#cancelling,
+      record: this.#publish,
+      blob: (text) => this.#journal.blob(text),
       send: (request) => this.send(request),
     });
     this.#deliverables = createDeliverables(journal);
-    this.#adapterFactory = factory;
-    Object.assign(this, {
-      quietMs,
-      hardMs,
-      ui,
-      workers,
-      onBackgroundError,
+    this.#creation = new CollaborationStart({
+      find: id => journal.find(id),
+      closed: () => this.closed,
+      cleaning: (id) => this.#collaborationCleanups.has(id),
+      get: (id) => this.get(id),
+      record: this.#publish,
+      join: (round, agent) => this.join(round, agent),
+      launch: (round) => { void this.#launchCollaborationWindow(round); },
+      readHandoff: this.#deliverables.readHandoff,
     });
-    this.projects = new Map();
-    this.collabs = new Map();
+    this.#adapterFactory = factory;
+    this.#issueWorkerEndpoint = issueWorkerEndpoint;
+    /** @readonly */
+    this.quietMs = quietMs;
+    /** @readonly */
+    this.hardMs = Object.freeze({ ...hardMs });
+    // Preserve the public diagnostic fields for JavaScript consumers too.
+    for (const name of ["quietMs", "hardMs"])
+      Object.defineProperty(this, name, { writable: false, configurable: false });
+    this.#openWindow = ui;
+    this.#reportError = (error) => observeSafely(() => onBackgroundError(error));
     this.#scheduler = new TaskScheduler({ maxConcurrent, queueLimit, queueTimeoutMs });
-    this.metrics = {};
+    this.#taskWaiters = new TaskWaiters(
+      (id) => this.check(id),
+      (id) => typeof id === "string" && this.#scheduler.isRunning(id),
+    );
+    this.#terminal = new TerminalState({
+      record: (...args) => this.record(...args),
+      resident: (id) => this.#residents.peek(id),
+      revoke: (id) => this.#notifyTerminal(id),
+      cancelled: (task) => this.#taskWaiters.notify(task.id, task),
+    });
+    this.#admission = createTaskAdmission({
+      journal, scheduler: this.#scheduler, budget: this.#budget, workers,
+    });
+    this.#residents = new CollaborationCache({
+      journal,
+      restore: (round) => this.#terminal.restore(round),
+      reserved: () => {
+        /** @type {Set<string>} */
+        const ids = new Set();
+        if (this.#admission.activeCollaboration != null) ids.add(this.#admission.activeCollaboration);
+        for (const slot of this.#workerSlots.values())
+          if (this.#workerReserved(slot)) ids.add(slot.task.collab_id);
+        return ids;
+      },
+    });
     for (const e of journal.scan({
-      types: ["project.registered", "metric.samples"],
+      types: [projectRegistered, activitySamplesRecorded],
     }))
       this.#reduce(e);
+    // Replay only the publication markers. Recover the round itself lazily.
+    for (const event of journal.scan({ types: [artifactDelivered, manifestPublished] })) {
+      const id = event.collab_id;
+      if (!id) continue;
+      const delivery = pendingManifest(this.#manifestRepairs.get(id)?.delivery, event);
+      if (delivery === undefined) this.#manifestRepairs.delete(id);
+      else this.#manifestRepairs.set(id, { delivery, after: 0 });
+    }
     // A daemon restart cannot safely resurrect an interrupted external effect.
     for (const id of journal.recoveryCandidates()) {
       const c = this.get(id);
@@ -146,7 +252,7 @@ export class Engine extends EventEmitter {
         for (const task of pending)
           this.record(
             c,
-            "task.cancelled",
+            taskEvents.cancelled,
             { reason: "terminal_recovery" },
             { task_id: task.id, agent: task.to },
           );
@@ -157,454 +263,197 @@ export class Engine extends EventEmitter {
       if (c.state === "awaiting_review" && c.reviewer !== "user")
         this.invalidateReview(c, "REVIEW_INTERRUPTED_BY_RESTART", "needs_work");
       else if (pending.length)
-        this.record(c, "collaboration.state", {
+        this.record(c, collaborationStateChanged, {
           state: "needs_work",
           reason: "bridge_restart",
         });
     }
-    this.timer = setInterval(() => {
+    this.#timer = setInterval(() => {
       try {
         this.monitor();
       } catch (error) {
-        this.onBackgroundError(error);
+        this.#reportError(error);
       }
     }, 1000);
-    this.timer.unref();
+    this.#timer.unref();
   }
+  /** @param {JournalEvent} e */
   #reduce(e) {
-    const d = e.data;
-    if (e.type === "project.registered") {
-      this.projects.set(e.project_id, d);
+    if (e.type === projectRegistered) {
+      this.#creation.restoreProject(e);
       return;
     }
-    let c = this.collabs.get(e.collab_id);
-    if (e.type === "collaboration.started") {
-      c = collaborationFromStart(e);
-      this.collabs.set(c.id, c);
-    }
-    if (e.type === "metric.samples") {
-      const m = (this.metrics[e.agent] ??= { first: [], gaps: [] });
-      if (d.first_event_ms != null) m.first.push(d.first_event_ms);
-      m.first = m.first.slice(-1000);
-      m.gaps.push(...d.gaps_ms);
-      m.gaps = m.gaps.slice(-10000);
-    }
-    if (!c) return;
-    const taskChange = projectCollaborationEvent(c, e);
-    if (taskChange?.previous) Object.assign(taskChange.previous, taskChange.next);
-    else if (taskChange) storeTask(c.tasks, e.task_id, taskChange.next);
+    if (e.type === activitySamplesRecorded) this.#activityHistory.record(e);
+    this.#residents.apply(e);
   }
-  record(c, type, data, opts = {}) {
-    return this.log.append(type, c, data, {
+  // A failing listener cannot prevent the daemon from revoking its grants.
+  /** @param {string} id */
+  #notifyTerminal(id) {
+    for (const listener of this.rawListeners("collaborationTerminal"))
+      observeSafely(() => listener.call(this, id), this.#reportError);
+  }
+  // Direct callers and native worker observations use synchronous failures
+  // for control flow. Admission and settlement must finish after commit.
+  /** @param {EventOwner} c @param {string} type @param {Record<string, unknown>} data @param {EventOptions} [opts] */
+  record(c, type, data, opts) {
+    return this.#publish(c, type, data, opts, true);
+  }
+  /** @param {EventOwner} c @param {string} type @param {Record<string, unknown>} data @param {EventOptions} [opts] */
+  #publish = (c, type, data, opts = {}, propagate = false) => {
+    return this.#journal.append(type, c, data, {
       ...opts,
-      onCommit: (event) => {
+      onCommit: (event, snapshot) => {
         this.#reduce(event);
         this.#budget.observeCommit(event);
-        if (isTerminalCollaboration(collaborationStateFromEvent(event)))
-          this.emit("collaborationTerminal", event.collab_id);
-        this.emit("event", event);
-        if (event.task_id && taskEndedByEvent(event)) this.#notifyTaskWaiters(event.task_id);
+        if (event.collab_id != null && isTerminalCollaboration(collaborationStateFromEvent(event)))
+          this.#notifyTerminal(event.collab_id);
+        const finishedId = taskEndedByEvent(event) ? event.task_id : null;
+        try {
+          for (const listener of this.rawListeners("event")) {
+            const notify = () => listener.call(this, snapshot());
+            if (propagate) observeRejection(notify(), this.#reportError);
+            else observeSafely(notify, this.#reportError);
+          }
+        } finally {
+          if (finishedId != null) this.#taskWaiters.notify(finishedId);
+        }
       },
     });
+  };
+  // Inspect residency without loading a round, updating its recency, or
+  // handing callers the maps that own the current project and task objects.
+  cachedCollaborationIds() {
+    return this.#residents.ids();
   }
+  /** @param {string | null} id */
   get(id) {
-    if (!this.collabs.has(id)) {
-      for (const e of this.log.scan({ collab_id: id, types: collaborationProjectionEventTypes }))
-        this.#reduce(e);
-      const hydrated = this.collabs.get(id);
-      if (hydrated) this.#applyTerminalFallback(hydrated);
-    }
-    const c = this.collabs.get(id);
-    if (!c) throw new Error("COLLABORATION_NOT_FOUND");
-    c.accessed = Date.now();
-    for (const old of [...this.collabs.values()].sort(
-      (a, b) => (a.accessed || 0) - (b.accessed || 0),
-    )) {
-      if (this.collabs.size <= 16) break;
-      if (
-        old.id === id ||
-        old.id === this.#admittingCollaboration ||
-        Object.values(old.tasks).some(taskInFlight) ||
-        [...this.#workerSlots.values()].some(
-          (slot) => slot.task.collab_id === old.id && this.#workerReserved(slot),
-        )
-      )
-        continue;
-      this.collabs.delete(old.id);
-    }
-    return c;
+    return this.#residents.get(id);
   }
-  #applyTerminalFallback(view, cancelled) {
-    const local = this.#terminalFallbacks.get(view.id);
-    if (local?.stop && view.epoch <= local.stop.epoch) {
-      const updatedAt = view.updated_at;
-      projectCollaborationLifecycle(view, local.stop);
-      if (updatedAt > view.updated_at) view.updated_at = updatedAt;
-      const cancellation = { ...local.stop, type: "task.cancelled" };
-      for (const task of Object.values(view.tasks ?? {})) {
-        if (!taskInFlight(task)) continue;
-        Object.assign(task, projectTask(task, cancellation));
-        cancelled?.push(task);
-      }
-    }
-    if (local?.cleanup && view.epoch <= local.cleanup.epoch)
-      projectTerminalOutcome(view, local.cleanup);
-    return view;
-  }
+  /** @param {DirectoryQuery} [options] */
   collaborations(options) {
-    const page = this.log.collaborations(options);
-    if (!this.#terminalFallbacks.size) return page;
-    return {
-      ...page,
-      items: page.items.map((item) => this.#applyTerminalFallback({ ...item })),
-    };
+    return this.#terminal.directory(this.#journal.collaborations(options));
   }
   get closed() {
     return this.#shutdownMode !== undefined;
   }
+  /** @param {Resident} c @param {number} epoch */
   assertLive(c, epoch) {
     if (this.closed) throw new Error("BRIDGE_RELOADING");
     this.#assertCurrentEpoch(c, epoch);
   }
+  /** @param {Resident} c @param {number} epoch */
+  #assertAdmission(c, epoch) {
+    this.assertLive(c, epoch);
+    if (!canDispatchEpoch(c.epoch)) throw new Error("NEW_COLLABORATION_REQUIRED: 请核对交接内容后另开合作");
+  }
+  /** @param {Resident} c @param {number} epoch */
   #assertCurrentEpoch(c, epoch) {
     if (isTerminalCollaboration(c.state) || c.epoch !== epoch)
       throw new Error("COLLABORATION_BARRIER");
   }
-  create({
-    project_id,
-    cwd,
-    title,
-    goal,
-    participants = [],
-    upstream,
-    budget = {},
-    budget_profile,
-    reviewer = "user",
-    execution = {},
-    coordinator,
-  }) {
-    if (this.closed) throw new Error("BRIDGE_RELOADING");
-    if (!cwd || !isAbsolute(cwd)) throw new Error("Absolute cwd required");
-    cwd = realpathSync(cwd);
-    const workspace = statSync(cwd, { bigint: true });
-    if (!workspace.isDirectory()) throw new Error("Invalid cwd");
-    if (coordinator != null && !workerKinds.includes(coordinator))
-      throw new Error("INVALID_COORDINATOR");
-    if (!execution || typeof execution !== "object" || Array.isArray(execution))
-      throw new Error("INVALID_EXECUTION_MAP");
-    execution = Object.fromEntries(
-      Object.entries(execution).map(([agent, options]) => {
-        if (!workerKinds.includes(agent)) throw new Error("UNKNOWN_AGENT");
-        return [agent, normalizeExecution(options)];
-      }),
-    );
-    if (!goal?.trim()) throw new Error("Self-contained goal required");
-    budget = resolveBudget(budget_profile, budget);
-    if (!Array.isArray(participants) || !participants.every(validParticipant))
-      throw new Error("Unknown participant");
-    if (reviewer !== "user" && !workerKinds.includes(reviewer))
-      throw new Error("Unknown reviewer");
-    project_id ??= `project-${createHash("sha256")
-      .update(process.platform === "win32" ? cwd.toLowerCase() : cwd)
-      .digest("hex")
-      .slice(0, 16)}`;
-    const draft = {
-      project_id, cwd, title: title || goal.slice(0, 50), goal, reviewer, execution, coordinator, budget,
-    };
-    if (upstream) {
-      this.#projectFor(project_id, cwd);
-      return this.#continueCollaboration(upstream, draft, [...participants], workspace);
-    }
-    return this.#startCollaboration(draft, participants);
+  /** @param {import("./collaboration-start.mjs").CreateRequest} request */
+  create(request) {
+    return this.#creation.create(request);
   }
-  #projectFor(project_id, cwd) {
-    const existing = this.projects.get(project_id);
-    if (existing?.cwd != null && existing.cwd !== cwd)
-      throw new Error("PROJECT_WORKSPACE_MISMATCH");
-    if (this.#registeringProjects.has(project_id)) throw new Error("PROJECT_REGISTRATION_IN_PROGRESS");
-    return existing;
-  }
-  #upstreamSource(id) {
-    const source = this.get(id);
-    if (!isTerminalCollaboration(source.state) || !source.handoff)
-      throw new Error("Upstream must be terminal with handoff");
-    if (processCleanupUnverified(source) ||
-        (source.processes?.verified !== true && this.#collaborationCleanups.has(source.id)))
-      throw new Error("STOP_CLEANUP_PENDING");
-    return source;
-  }
-  async #continueCollaboration(id, draft, participants, workspace) {
-    const { epoch, state, handoff } = this.#upstreamSource(id);
-    const { signal } = this.#upstreamReadLifetime;
-    const snapshot = await readUntilAborted(signal, (readSignal) => this.#deliverables.readHandoff(handoff, readSignal));
-    const assertCurrent = () => {
-      const cwd = realpathSync(draft.cwd);
-      const directory = statSync(cwd, { bigint: true });
-      if (relative(draft.cwd, cwd) || !directory.isDirectory() || directory.dev !== workspace.dev || directory.ino !== workspace.ino)
-        throw new Error("Invalid cwd");
-      const current = this.#upstreamSource(id);
-      if (current.epoch !== epoch || current.state !== state || current.handoff.event_id !== handoff.event_id ||
-          current.handoff.path !== handoff.path || current.handoff.sha256 !== handoff.sha256)
-        throw new Error("UPSTREAM_HANDOFF_CHANGED");
-      snapshot.assertCurrent();
-    };
-    return this.#startCollaboration(draft, participants, { handoff: snapshot.handoff, assertCurrent });
-  }
-  #startCollaboration({ project_id, ...draft }, participants, upstream) {
-    if (this.closed) throw new Error("BRIDGE_RELOADING");
-    const { cwd } = draft;
-    const existing = this.#projectFor(project_id, cwd);
-    upstream?.assertCurrent();
-    const c = { id: randomUUID(), epoch: 1, project_id };
-    const canInitialize = (current) => !this.closed && current.epoch === c.epoch && !isTerminalCollaboration(current.state);
-    let current;
-    this.#startingCollaborations++;
-    try {
-      if (!existing) {
-        const p = { id: project_id, cwd, title: cwd.split(/[\\/]/).pop() };
-        this.#registeringProjects.add(project_id);
-        try {
-          this.record({ project_id, id: null, epoch: 0 }, "project.registered", p);
-        } finally {
-          this.#registeringProjects.delete(project_id);
-        }
-        if (this.closed) throw new Error("BRIDGE_RELOADING");
-        upstream?.assertCurrent();
-      }
-      this.record(c, "collaboration.started", { ...draft, upstream: upstream?.handoff ?? null });
-      current = this.get(c.id);
-      for (const agent of participants) {
-        if (!canInitialize(current)) break;
-        this.join(current, agent);
-        current = this.get(c.id);
-      }
-    } finally {
-      this.#startingCollaborations--;
-    }
-    if (canInitialize(current)) void this.#launchCollaborationWindow(current);
-    return current;
-  }
+  /** @param {Resident} c */
   async #launchCollaborationWindow(c) {
-    const epoch = c.epoch;
+    const { id, epoch } = c;
     try {
-      await this.ui(c);
-    } catch (error) {
-      if (!this.closed && this.log.writable) {
+      await this.#openWindow(c);
+    } catch (reason) {
+      // Read a possibly dynamic failure before checking the current epoch.
+      const error = asError(reason, "UI_LAUNCH_FAILED");
+      if (!this.closed && this.#journal.writable) {
         try {
-          const current = this.get(c.id);
+          const current = this.get(id);
           if (current.epoch === epoch && !isTerminalCollaboration(current.state)) {
-            this.record(current, "ui.launch_failed", { error: error.message });
+            this.#publish(current, "ui.launch_failed", { error: error.message });
             return;
           }
         } catch (publicationError) {
-          this.onBackgroundError(error);
-          this.onBackgroundError(publicationError);
+          this.#reportError(error);
+          this.#reportError(publicationError);
           return;
         }
       }
-      this.onBackgroundError(error);
+      this.#reportError(error);
     }
   }
+  /** @param {Resident} c @param {string} agent */
   join(c, agent) {
-    if (!validParticipant(agent)) throw new Error("Unknown participant");
-    if (!c.participants[agent]) this.record(c, "participant.joined", { agent });
+    if (!isParticipant(agent)) throw new Error("Unknown participant");
+    if (!c.participants[agent]) this.#publish(c, participantEvents.joined, { agent });
   }
-  send({
-    collab_id,
-    from = "user",
-    to,
-    body,
-    id = randomUUID(),
-    epoch,
-    write_scope = [],
-    hop = 0,
-    delegate_depth = 0,
-    type = "request",
-    reply_to = null,
-    retry_of,
-    execution,
-    routing,
-  }, { applyRetrySelection = false, reviewId } = {}) {
-    const c = this.get(collab_id);
-    epoch ??= c.epoch;
+  /**
+   * @param {import("./task-events.mjs").TaskRequest} request
+   * @param {{applyRetrySelection?: boolean, reviewId?: string}} [options]
+   */
+  send(request, { applyRetrySelection = false, reviewId } = {}) {
+    const c = this.get(request.collab_id);
+    const epoch = request.epoch ?? c.epoch;
     const assertAdmission = () => {
-      this.assertLive(c, epoch);
+      this.#assertAdmission(c, epoch);
       if (reviewId !== undefined && !this.#matchesReview(c, reviewId))
         throw new Error("STALE_REVIEW");
     };
     assertAdmission();
-    const automatic = to === "auto";
-    if (automatic && (type !== "request" || retry_of || execution != null))
-      throw new Error("AUTO_ROUTE_REQUIRES_REQUEST_WITHOUT_EXECUTION_OVERRIDE");
-    if (routing !== undefined && !automatic)
-      throw new Error("TASK_ROUTING_REQUIRES_AUTO");
-    const requestedRouting = automatic ? normalizeRouting(routing) : null;
-    const explicitExecution =
-      execution == null ? null : normalizeExecution(execution);
-    if (
-      explicitExecution &&
-      !retry_of &&
-      from !== "user" &&
-      c.coordinator &&
-      from !== c.coordinator
-    )
-      throw new Error("MODEL_SELECTION_REQUIRES_COORDINATOR");
-    const messageId = `message:${id}`;
-    const old = this.log.find(messageId);
-    if (old) {
-      const duplicate = admittedTaskReceipt(old, taskById(c.tasks, old.task_id), {
-        collabId: c.id, from, to, body, type, routing: requestedRouting,
-        execution: explicitExecution, retryOf: retry_of,
-      });
-      if (duplicate) return duplicate;
-    }
-    if (this.#admittingCollaboration) throw new Error("TASK_ADMISSION_IN_PROGRESS");
-    // Event listeners run synchronously and can attempt another admission.
-    let receipt;
-    this.#admittingCollaboration = c.id;
-    try {
-      if (old) {
-        // A subscriber can fail after the queue record is durable, before it is projected.
-        if (this.log.taskCollaboration(old.task_id))
-          throw new Error("TASK_ADMISSION_RELOAD_REQUIRED");
-        if (!old.data.admission_key) throw new Error("TASK_ADMISSION_INCOMPLETE");
-      }
-      if (
-        typeof body !== "string" ||
-        !body.trim() ||
-        Buffer.byteLength(body) > 32768
-      )
-        throw new Error(
-          "Message must contain 1..32768 bytes; use artifact references",
-        );
-      this.#scheduler.assertAdmission(type);
-      if (
-        !Number.isSafeInteger(delegate_depth) ||
-        delegate_depth < 0 ||
-        (type === "request" && delegate_depth > 2)
-      )
-        throw new Error("DELEGATION_DEPTH_EXCEEDED: maximum 2");
-      if (!Number.isSafeInteger(hop) || hop < 0) throw new Error("INVALID_HOP");
-      if (type === "request") this.#budget.assertRequest(c, hop);
-      const route = old
-        ? old.data.routing
-        : automatic && routeTask(
-            requestedRouting,
-            this.workers({ cwd: c.cwd }).filter((agent) =>
-              agent !== from && !c.participants[agent]?.unavailable &&
-              c.participants[agent]?.state !== "left"
-            ),
-          );
-      if (route) to = route.selected;
-      const taskRouting = route || taskById(c.tasks, retry_of)?.routing;
-      const effectiveExecution = old?.data.execution ?? (
-        applyRetrySelection ? explicitExecution : {
-          ...(c.execution?.[to] || {}),
-          ...(explicitExecution || {}),
-        }
-      );
-      const task_id = old?.task_id ?? randomUUID();
-      const scopes = write_scope.map((p) => {
-        const canonical = realpathSync(resolve(c.cwd, p));
-        if (!containsPath(c.cwd, canonical))
-          throw new Error("Write scope outside workspace");
-        return canonical;
-      });
-      const admissionKey = taskAdmissionKey({
-        write_scope: scopes,
-        hop,
-        delegate_depth,
-        reply_to,
-        retry_of,
-        execution: explicitExecution,
-      }, old, epoch);
-
+    /** @param {import("./task-admission.mjs").Dispatch} plan @param {string} messageId */
+    const publish = (plan, messageId) => {
+      const { message, queued, selectExecution, receipt } = plan;
+      const { task_id } = receipt;
+      const { to, message_type: type } = queued;
+      // Recheck after every synchronous callback before the queue commit.
+      /** @param {string} event @param {Record<string, unknown>} data @param {EventOptions} [options] */
+      const step = (event, data, options) => {
+        this.#publish(c, event, data, options);
+        assertAdmission();
+      };
+      assertAdmission();
       this.join(c, to);
-      if (type === "request" && !c.coordinator)
-        this.record(c, "collaboration.coordinator", {
-          agent: from === "user" ? to : from,
-        });
-      if (!old && explicitExecution && (!retry_of || applyRetrySelection))
-        this.record(c, "execution.selected", effectiveExecution, { agent: to });
+      assertAdmission();
+      const selection = chooseCoordinator(c, queued);
+      if (selection) step(coordinatorSelected, selection);
+      if (selectExecution) step(executionSelected, queued.execution, { agent: to });
       if (type !== "review") {
         this.invalidateReview(c, "new_task", "active");
-        if (c.state === "needs_work")
-          this.record(c, "collaboration.state", { state: "active" });
+        assertAdmission();
+        if (c.state === "needs_work") step(collaborationStateChanged, { state: "active" });
       }
-      assertAdmission();
-      if (!old)
-        this.record(
-          c,
-          "message.sent",
-          {
-            id,
-            from,
-            to,
-            body,
-            type,
-            reply_to,
-            execution: effectiveExecution,
-            admission_key: admissionKey,
-            ...(route ? { routing: route } : {}),
-            internal: type === "result" || undefined,
-          },
-          { id: messageId, task_id },
-        );
-      // A synchronous observer can stop the collaboration while handling a record.
-      assertAdmission();
-      this.record(
-        c,
-        "task.queued",
-        {
-          collab_id: c.id,
-          from,
-          to,
-          body,
-          execution: effectiveExecution,
-          ...(taskRouting ? { routing: taskRouting } : {}),
-          message_type: type,
-          reply_to,
-          retry_of,
-          write_scope: scopes,
-          hop,
-          delegate_depth,
-          enqueued_at: now(),
-        },
-        { task_id },
-      );
+      if (message) step(messageEvents.sent, message, { id: messageId, task_id });
+      this.#publish(c, taskEvents.queued, { ...queued, enqueued_at: Date.now() }, { task_id });
       this.assertLive(c, epoch);
-      receipt = {
-        task_id,
-        collab_id: c.id,
-        ...(route ? { to, routing: route } : {}),
-      };
       const task = taskById(c.tasks, task_id);
+      assertAdmittedTask(task, plan, epoch);
       if (reviewId !== undefined) {
         if (!this.#matchesReview(c, reviewId)) {
           if (task.state === "queued")
-            this.record(c, "task.cancelled", { reason: "STALE_REVIEW" }, { task_id, agent: to });
+            this.#publish(c, taskEvents.cancelled, { reason: "STALE_REVIEW" }, { task_id, agent: to });
           throw new Error("STALE_REVIEW");
         }
-        this.record(c, "review.dispatched", { ...receipt, epoch });
+        this.#publish(c, reviewEvents.dispatched, { ...receipt, epoch });
         this.assertLive(c, epoch);
+        if (taskById(c.tasks, task_id) !== task)
+          throw new Error("TASK_ADMISSION_RELOAD_REQUIRED");
       }
       if (task.state === "queued") this.#scheduler.enqueue(task);
-    } finally {
-      this.#admittingCollaboration = undefined;
-    }
+    };
+    const receipt = this.#admission.admit(c, request, { epoch, applyRetrySelection }, publish);
+    if ("duplicate" in receipt) return receipt;
     void this.#launchCollaborationWindow(c);
     this.pump();
     return { ...receipt, epoch: c.epoch };
   }
+  /** @param {{collab_id: string, task_id: TaskId, epoch?: number, execution?: unknown}} request */
   retryTask({ collab_id, task_id, epoch, execution }) {
     const c = this.get(collab_id);
-    this.assertLive(c, epoch ?? c.epoch);
+    this.#assertAdmission(c, epoch ?? c.epoch);
     const task = taskById(c.tasks, task_id);
     if (
       !task ||
       task.state !== "failed" ||
       task.message_type === "review" ||
-      !validParticipant(task.to)
+      (task.message_type !== undefined && !isTaskMessageType(task.message_type)) ||
+      !isParticipant(task.to)
     )
       throw new Error("TASK_NOT_RETRYABLE");
     const selected =
@@ -616,7 +465,7 @@ export class Engine extends EventEmitter {
       epoch,
       from: task.from,
       to: task.to,
-      body: task.body,
+      body: task.body ?? "",
       id: `retry:${task.id}`,
       write_scope: task.write_scope,
       hop: task.hop,
@@ -627,55 +476,110 @@ export class Engine extends EventEmitter {
       execution: selected,
     }, { applyRetrySelection: execution != null });
   }
-  busyKey(c, agent) {
-    return `${c.id}:${agent}`;
-  }
+  /** @param {Pick<Resident, "id">} collaboration @param {string} agent */
   workerContext(collaboration, agent) {
-    const slot = this.#workerSlots.get(this.busyKey(collaboration, agent));
+    const slot = this.#workerSlots.get(workerKey(collaboration, agent));
     if (!slot) return null;
+    // Scoped requests follow the latest turn, even when the endpoint was
+    // issued earlier. Never expose the live task or its payload to the router.
+    const { id, hop, delegate_depth, message_type } = slot.task;
+    const running = slot.turn !== null;
     return {
-      task: slot.task,
-      running: slot.running,
+      running,
+      reviewing: running && message_type === "review",
+      task_id: id,
+      hop,
+      delegate_depth,
     };
   }
+  /** @param {Pick<Resident, "id">} collaboration @param {string} agent */
   workerMcpBinding(collaboration, agent) {
-    const slot = this.#workerSlots.get(this.busyKey(collaboration, agent));
-    const binding = slot?.runtime.mcpBinding;
-    return binding ? { ...binding, delegate_depth: slot.task?.delegate_depth ?? 0 } : null;
+    const slot = this.#workerSlots.get(workerKey(collaboration, agent));
+    if (!slot) return null;
+    const binding = slot.runtime.mcpBinding;
+    return binding ? { ...binding, delegate_depth: slot.task.delegate_depth } : null;
   }
+  /** @param {import("./budget-runtime.mjs").BudgetRequest} options */
   planBudget(options) {
     return this.#budget.plan(options);
   }
+  /** @param {import("./usage-events.mjs").Refund} proof */
+  confirmRefund(proof) {
+    return this.#budget.confirmRefund(proof);
+  }
+  /** @param {WorkerSlot | undefined} slot */
   #workerReserved(slot) {
     return Boolean(
       slot && (slot.retirement || this.#scheduler.hasReservation(slot.task.id)),
     );
   }
-  #markCleanupFailed(slot, error) {
+  /** @param {WorkerSlot} slot @param {unknown} reason */
+  #markCleanupFailed(slot, reason) {
+    const error = asError(reason, "PROCESS_TREE_TERMINATION_UNCONFIRMED");
     slot.cleanupFailure = error;
     this.#scheduler.retain(slot.task.id);
+    return error;
+  }
+  /** @param {WorkerSlot} slot @param {Resident} collaboration @param {EventOptions} owner @param {unknown} reason */
+  #cleanupFailure(slot, collaboration, owner, reason) {
+    const error = this.#markCleanupFailed(slot, reason);
+    if (this.#journal.writable)
+      this.#publish(collaboration, processCleanupFailed, { error: error.message }, owner);
+    else this.#reportError(error);
   }
   dispatchSnapshot() {
     return this.#scheduler.snapshot();
   }
-  #sessionBlocked(c, task) {
-    const slot = this.#workerSlots.get(this.busyKey(c, task.to));
-    return this.#workerReserved(slot);
+  /** @param {WorkerSlot} slot @param {RecordOutput} record @param {unknown} original @param {unknown} reason */
+  #turnCleanupError(slot, record, original, reason) {
+    const cleanup = this.#markCleanupFailed(slot, reason);
+    if (!this.#journal.writable) {
+      this.#reportError(cleanup);
+      return original;
+    }
+    const message = errorMessage(original) ?? "WORKER_FAILED";
+    record(processCleanupFailed, { error: cleanup.message, original_error: message });
+    return new TurnCleanupError(`${message}; cleanup: ${cleanup.message}`, { cause: original });
   }
-  #publishTaskResult(c, task, result, { observed, startedAt, isLive, flushOutput }) {
-    const ref = this.#budget.settle(c, task, { observed, final: result.usage, startedAt, isLive }, () => {
-      flushOutput();
-      return this.#taskOutcomes.complete(c, task, result.text);
-    });
-    this.#taskOutcomes.forward(c, task, result.text, ref);
+  /**
+   * @param {import("../projection").WorkspaceCollaboration} c
+   * @param {ScheduledTask} task
+   * @param {import("./worker-runtime.mjs").WorkerReply} result
+   * @param {import("./budget-runtime.mjs").Settlement & {flushOutput(): void}} options
+   */
+  #publishTaskResult(c, task, result, { flushOutput, ...settlement }) {
+    // The provider has returned. Local publication errors must never trip
+    // provider quota detection, including the final result blob.
+    try {
+      const notifySender = this.#budget.settle(c, task, settlement, () => {
+        flushOutput();
+        return this.#taskOutcomes.complete(c, task, result.text);
+      });
+      notifySender?.();
+    } catch (error) {
+      throw isErrorInstance(error, WorkerOutputError) ? error : new WorkerOutputError(error);
+    }
+  }
+  /**
+   * Every queued task pins its owner. As long as the previous task stayed
+   * queued, the last eviction check still covers the other residents.
+   * A start, removal or expiry can publish events and call back into Engine.
+   * @param {"dispatch" | "monitor"} mode
+   */
+  *#queuedTasks(mode) {
+    /** @type {ScheduledTask | undefined} */
+    let previous;
+    for (const task of this.#scheduler.pending()) {
+      if (this.closed || !this.#journal.writable || (mode === "dispatch" && !this.#scheduler.hasCapacity())) break;
+      const c = this.#residents.get(task.collab_id, previous);
+      const key = workerKey(c, task.to);
+      yield { task, c, key, slot: this.#workerSlots.get(key) };
+      previous = this.#scheduler.isPending(task) ? task : undefined;
+    }
   }
   pump() {
-    if (this.closed || !this.log.writable) return;
-    for (const task of this.#scheduler.pending()) {
-      if (!this.#scheduler.hasCapacity()) break;
+    for (const { task, c, key, slot: existing } of this.#queuedTasks("dispatch")) {
       const id = task.id;
-      const c = this.get(task.collab_id);
-      const key = this.busyKey(c, task.to);
       if (isTerminalCollaboration(c.state) || c.epoch !== task.epoch) {
         this.#scheduler.drop(id);
         continue;
@@ -683,251 +587,100 @@ export class Engine extends EventEmitter {
       const unavailable = c.participants[task.to]?.unavailable;
       if (
         task.message_type === "result" &&
-        !task.retry_of &&
+        !isTaskId(task.retry_of) &&
         unavailable
       ) {
         this.#scheduler.drop(id);
         this.#taskOutcomes.fail(c, task, unavailable);
         continue;
       }
-      if (this.#sessionBlocked(c, task)) {
-        this.#scheduler.markBlocked(id);
-        continue;
-      }
-      if (!this.#scheduler.start(id)) continue;
-      void this.run(c, task)
+      if (!this.#scheduler.start(id, this.#workerReserved(existing))) continue;
+      void this.#runReservedTask(c, task, existing?.runtime)
         .catch((error) => {
-          if (!this.log.writable)
-            throw error instanceof WorkerOutputError ? error.cause : error;
-          this.#taskOutcomes.fail(c, task, error.message, {
-            providerError: !(error instanceof WorkerOutputError),
+          // A committed outcome outlives its follow-up metrics and cleanup.
+          // Report those faults without publishing a second terminal state.
+          if (this.#journal.writable && !canPublishTaskOutcome(c, task)) return;
+          if (!this.#journal.writable || !taskInFlight(task))
+            throw isErrorInstance(error, WorkerOutputError) ? error.cause : error;
+          const origin = isErrorInstance(error, TurnCleanupError) ? error.cause : error;
+          this.#taskOutcomes.fail(c, task, errorMessage(error) ?? "WORKER_FAILED", {
+            providerMessage: isErrorInstance(origin, WorkerOutputError) ? undefined : errorMessage(origin),
           });
         })
         .finally(() => {
           const slot = this.#workerSlots.get(key);
           this.#scheduler.finish(
             id,
-            slot?.task.id === id && Boolean(slot.retirement || slot.cleanupFailure),
+            // A pending cancellation still owns the write scopes until confirmed retirement.
+            slot?.task.id === id && (this.#cancelling() || Boolean(slot.retirement || slot.cleanupFailure)),
           );
-          if (this.log.writable)
-            void this.settleReviewer(c, task).catch(this.onBackgroundError);
-          this.#notifyTaskWaiters(id);
+          void this.#settleReviewer(c, task).catch(this.#reportError);
+          this.#taskWaiters.notify(id);
           this.pump();
         })
-        .catch(this.onBackgroundError);
+        .catch(this.#reportError);
     }
   }
-  prompt(c, task) {
-    const routing = task.routing;
-    const acceptance = routing?.acceptance ? `\nAcceptance criteria: ${routing.acceptance}` : "";
-    const guidance = task.message_type !== "review" && task.to === c.coordinator
-      ? `\nBefore a large fan-out, inspect mesh_budget and plan against the expected task count, retries and usage. Raise only the needed limits with a reason. For additional delegation, use mesh_send with to=auto and a truthful routing kind and complexity, or choose explicitly using these local profiles: ${JSON.stringify(agentProfiles)}. Use routine for small familiar changes, bulk_low_risk only for high-volume repetitive low-requirement work, and 3d with concrete acceptance criteria for Kimi. If no suitable worker is available, keep work local or surface the constraint; do not misclassify.
-${googleCollaborationRules}`
-      : "";
-    return `You are ${task.to} in AgentsBridge Collaboration ${c.id}, epoch ${task.epoch}, task_id ${task.id}.\nProject: ${c.cwd}\nGoal: ${c.goal}\n${c.upstream ? `Upstream handoff (facts only; new CLI session):\n${JSON.stringify(c.upstream)}\n` : ""}Deliverables: ${JSON.stringify(c.artifacts)}\n${task.retry_of ? `Retry of ${task.retry_of}. Check what the earlier run already changed before taking action.\n` : ""}${task.message_type === "result" ? "RESULT notification: consume the returned findings; do not acknowledge back or re-delegate unless genuinely required." : "REQUEST"} from ${task.from}:\n${task.body}${acceptance}\n\nUse the agentsbridge mesh_send tool for additional collaboration only if available, never a legacy bridge. Each send is asynchronous; check tasks with mesh_check or mesh_wait. Do not wait in a loop on the task that invoked you. Do not call yourself. Respect write ownership: ${JSON.stringify(task.write_scope)}; when empty, avoid concurrent writes outside an explicitly assigned scope. Files are delivered using paths and hashes, not full contents. Return your own result even when there are no files. An optional mesh_complete reports your own task only. The bridge confirms your result when this CLI turn succeeds. The coordinator submits the collaboration after all assigned work succeeds. Only the collaboration coordinator ${c.coordinator || "user"} selects model/effort. Adapter execution options for this task: ${JSON.stringify(task.execution || {})}. Use mesh_models to inspect supported choices; never treat a prompt as a model switch or modify global CLI model configuration. Do not launch unrelated agents.${guidance}`;
-  }
-  async run(c, task) {
+  /** @param {Resident} c @param {ScheduledTask} task @param {WorkerRuntime | undefined} existing */
+  async #runReservedTask(c, task, existing) {
+    assertWorkspace(c);
     const agent = task.to;
-    const key = this.busyKey(c, agent);
-    let slot = this.#workerSlots.get(key);
-    if (!slot) {
-      slot = {
-        runtime: new WorkerRuntime(this.#adapterFactory.bind(this, agent, { cwd: c.cwd })),
-        running: false,
-      };
-      this.#workerSlots.set(key, slot);
-    }
-    slot.running = true;
-    slot.task = task;
-    const activity = new TaskActivity(agent, now());
-    slot.activity = activity;
-    const commands = new TaskCommands();
-    const alive = () => canPublishTaskOutcome(c, task);
-    const failure = Promise.withResolvers();
-    let eventError;
-    const failEvent = (error) => {
-      if (!alive() || eventError) return;
-      eventError = new WorkerOutputError(error);
-      failure.resolve();
-    };
-    const awaitWorker = async (start) => {
-      if (eventError) throw eventError;
-      const result = await Promise.race([start(), failure.promise]);
-      if (eventError) throw eventError;
-      return result;
-    };
-    const output = new TaskOutput({
-      isLive: () => alive() && !eventError,
-      onScheduledError: failEvent,
-      record: (type, data) => this.record(c, type, data, { agent: task.to, task_id: task.id }),
-      blob: (value, suffix) => this.log.blob(value, suffix),
+    const runtime = existing ?? new WorkerRuntime(
+      this.#adapterFactory.bind(this, agent, { cwd: c.cwd }), this.#reportError,
+    );
+    const activity = new TaskActivity(agent);
+    const alive = () => this.#taskOutcomes.canPublish(c, task);
+    const owner = { agent, task_id: task.id };
+    /** @type {RecordOutput} */
+    const record = (type, data) => { this.record(c, type, data, owner); };
+    const observer = createTaskObserver({
+      activity,
+      isLive: alive,
+      priorCounter: session => lastCounter(c, agent, session),
+      record,
+      blob: (value, suffix) => this.#journal.blob(value, suffix),
     });
-    const flushOutput = () => {
-      try {
-        output.flush();
-      } catch (error) {
-        throw new WorkerOutputError(error);
-      }
+    // Keep the latest task for scoped calls, even when its turn ends. Only
+    // the verified runtime is reused when a new turn claims the same worker.
+    /** @type {WorkerSlot} */
+    const slot = { runtime, task, turn: { activity, observer }, retirement: null, cleanupFailure: null };
+    this.#workerSlots.set(workerKey(c, agent), slot);
+    // An expired attempt may still own cleanup and one verified recovery.
+    // Recheck before each worker action. A separate writer can poison the
+    // shared journal even when this attempt's observer has seen no error.
+    const canDispatch = () => {
+      if (!alive()) return false;
+      if (observer.error) throw observer.error;
+      activity.assertWithinDeadline();
+      this.#journal.assertWritable();
+      return true;
     };
-    slot.output = output;
-    let reportedUsage;
-    const canReceive = () => alive() && !eventError;
-    const canObserve = () => canReceive() && activity.executing;
-    const recordEvent = (e) => {
-      const time = now();
-      // Register the host before publishing any task observations.
-      if (e.type === "process_started")
-        this.record(
-          c,
-          "process.started",
-          { host_pid: e.data.pid },
-          { agent: task.to, task_id: task.id },
-        );
-      if (!canObserve()) return;
-      const latency = activity.firstEventLatency(time);
-      if (latency !== undefined) {
-        this.record(
-          c,
-          "metric.first_event",
-          { latency_ms: latency },
-          { task_id: task.id, agent: task.to },
-        );
-      }
-      if (!canObserve()) return;
-      const state = activity.observe(e, time);
-      if (state !== undefined) {
-        this.record(
-          c,
-          "agent.state",
-          { state, inferred: false },
-          { agent: task.to, task_id: task.id },
-        );
-      }
-      if (!canObserve()) return;
-      if (e.type === "session") {
-        this.record(c, "session.bound", e.data, {
-          agent: task.to,
-          task_id: task.id,
-        });
-      } else if (e.type === "execution") {
-        this.record(c, "execution.configured", e.data, {
-          agent: task.to,
-          task_id: task.id,
-        });
-      } else if (e.type === "native") {
-        output.native(e.data);
-      } else if (e.type === "tool") {
-        const { id, data, type } = commands.observe(e.data, new Date().toISOString());
-        const commandOutput = data.output ?? "";
-        const ref = this.log.blob(commandOutput);
-        const done = type === commandEvents.completed;
-        activity.observeCommand(done);
-        this.record(
-          c,
-          type,
-          {
-            id,
-            command: data.command,
-            exit_code: data.exit_code ?? null,
-            summary: (typeof commandOutput === "string"
-              ? commandOutput
-              : JSON.stringify(commandOutput)
-            ).slice(0, 500),
-            output_ref: ref,
-            started_at: data.started_at,
-            native_status: data.status,
-          },
-          { agent: task.to, task_id: task.id },
-        );
-        if (!canObserve()) return;
-        this.record(
-          c,
-          "agent.state",
-          {
-            state: done ? "working" : "tool",
-            action: data.command || data.title,
-            action_started_at: new Date().toISOString(),
-          },
-          { agent: task.to, task_id: task.id },
-        );
-      } else if (e.type === "text" || e.type === "tool_output") {
-        if (e.type === "tool_output") commands.appendOutput(e.data.toolCallId, e.data.text);
-        output.text(e.data.text);
-      } else if (e.type === "usage") {
-        reportedUsage = e.data;
-      } else if (e.type === "diagnostic" || e.type === "approval")
-        this.record(
-          c,
-          `cli.${e.type}`,
-          {
-            ...e.data,
-            text: e.data.text?.slice(0, 1000),
-            ...(e.data.text ? { full_ref: this.log.blob(e.data.text) } : {}),
-          },
-          { agent: task.to, task_id: task.id },
-        );
-    };
-    const onEvent = (event) => {
-      if (!canReceive()) return;
-      try {
-        recordEvent(event);
-      } catch (error) {
-        failEvent(error);
-      }
-    };
+    const attach = () => runtime.attach(
+      observer.receive,
+      (signal) => workerLaunchOptions(c, task, this.#issueWorkerEndpoint, signal),
+      canDispatch,
+    );
     try {
-      this.record(
-        c,
-        "task.running",
-        { started_at: new Date().toISOString() },
-        { task_id: task.id, agent: task.to },
-      );
-      if (alive())
-        this.record(
-          c,
-          "agent.state",
-          { state: "working", inferred: false },
-          { task_id: task.id, agent: task.to },
-        );
-      for (let attempt = 0; attempt < 2; attempt++) {
+      record(taskEvents.running, { started_at: new Date().toISOString() });
+      while (alive()) {
+        // A hard-limit retry has its own wait for the first worker event.
+        record(participantEvents.observed, activity.current);
+        if (!alive()) return;
         try {
+          record(usageStarted, { attempt: activity.retries + 1 });
           if (!alive()) return;
-          reportedUsage = undefined;
-          const startOptions = () => {
-            const sessionId = c.participants[agent]?.session_id;
-            const mcpServers = this.mcpServers?.(c, task) || [];
-            const env = {
-              ...Object.fromEntries(
-                (mcpServers[0]?.env || []).map((e) => [e.name, e.value]),
-              ),
-              AGENTSBRIDGE_COLLAB_ID: c.id,
-              AGENTSBRIDGE_EPOCH: String(task.epoch),
-              AGENTSBRIDGE_AGENT: task.to,
-              MESH_DEPTH: String(task.delegate_depth),
-            };
-            return {
-              cwd: c.cwd,
-              sessionId,
-              env,
-              mcpServers,
-            };
-          };
-          await awaitWorker(() => slot.runtime.attach(onEvent, startOptions, () => {
-            if (!alive() || eventError) return false;
-            if (activity.hardExceeded) throw new Error("HARD_LIMIT_EXCEEDED");
-            return true;
-          }));
-          if (!alive()) {
-            await slot.runtime.terminate();
+          await observer.waitFor(attach);
+          if (!canDispatch()) {
+            if (!this.#cancelling()) await runtime.terminate();
             return;
           }
-          await awaitWorker(() =>
-            slot.runtime.configure(task.execution || {}, task.routing),
+          await observer.waitFor(() =>
+            runtime.configure(task.execution || {}, task.routing),
           );
-          if (!alive()) return;
+          if (!canDispatch()) return;
           this.record(
             c,
-            "message.delivered",
+            messageEvents.delivered,
             {
               from: task.from,
               to: task.to,
@@ -935,148 +688,123 @@ ${googleCollaborationRules}`
             },
             { task_id: task.id },
           );
-          if (!alive()) return;
-          const retryNote = activity.retries
-            ? "\nThis is the single automatic recovery after the hard time limit. Verify actual filesystem and recorded tool effects before continuing. Never blindly repeat file writes, commits, uploads or previously delivered messages. Resume preserves context but does not prove a prior external action failed."
-            : "";
-          const result = await awaitWorker(() =>
-            slot.runtime.send(this.prompt(c, task) + retryNote),
+          if (!canDispatch()) return;
+          const result = await observer.waitFor(() =>
+            runtime.send(taskPrompt(c, task, activity.retries)),
           );
-          if (!alive()) return;
-          if (activity.hardExceeded) throw new Error("HARD_LIMIT_EXCEEDED");
+          if (!canDispatch()) return;
           activity.finishExecution();
           this.#publishTaskResult(c, task, result, {
-            observed: reportedUsage,
-            startedAt: activity.startedAt,
+            attempt: activity.retries + 1,
+            outcome: "completed",
+            report: observer.receipt(result.usage),
+            elapsedMs: () => activity.elapsedMs(),
             isLive: alive,
-            flushOutput,
+            flushOutput: observer.flush,
           });
           break;
         } catch (error) {
           activity.finishExecution();
           if (!alive()) return;
-          error = eventError ?? error;
-          if (error instanceof WorkerOutputError) slot.runtime.detach(onEvent);
+          error = observer.error ?? error;
+          const retiring = isErrorInstance(error, WorkerOutputError)
+            ? runtime.detach(observer.receive) : undefined;
           try {
             await activity.interrupting;
-            await slot.runtime.terminate();
+            await (retiring ?? runtime.terminate());
             slot.cleanupFailure = null;
           } catch (cleanup) {
-            this.#markCleanupFailed(slot, cleanup);
-            if (!this.log.writable) {
-              this.onBackgroundError(cleanup);
-              throw error;
-            }
-            this.record(
-              c,
-              processCleanupFailed,
-              { error: cleanup.message, original_error: error.message },
-              { agent: task.to, task_id: task.id },
-            );
-            const failure = new Error(`${error.message}; cleanup: ${cleanup.message}`, {
-              cause: error,
-            });
-            throw error instanceof WorkerOutputError
-              ? new WorkerOutputError(failure)
-              : failure;
+            throw this.#turnCleanupError(slot, record, error, cleanup);
           }
           if (!alive()) return;
-          if (eventError) throw eventError;
-          if (error instanceof WorkerOutputError || !this.log.writable) throw error;
-          const sessionId = c.participants[agent]?.session_id;
-          if (attempt === 0 && activity.hardExceeded && sessionId) {
-            this.record(
-              c,
-              "task.retrying",
-              {
-                reason: "hard_limit",
-                session_id: sessionId,
-                retry_count: 1,
-                warning:
-                  "Verify effects of interrupted operations before retrying",
-              },
-              { task_id: task.id, agent: task.to },
-            );
-            activity.restart(now());
-            commands.discardPendingOutput();
-            continue;
+          if (this.#journal.writable && pendingUsage(task)) {
+            this.#budget.settle(c, task, {
+              attempt: activity.retries + 1,
+              outcome: activity.interrupting ? "timeout" : "failed",
+              report: observer.receipt(null),
+              elapsedMs: () => activity.elapsedMs(),
+              isLive: alive,
+            }, () => {});
+            if (!alive()) return;
           }
-          if (activity.hardExceeded && !error.message.startsWith("HARD_LIMIT_EXCEEDED"))
-            throw new Error(`HARD_LIMIT_EXCEEDED: ${error.message.trimEnd()}`, { cause: error });
-          throw error;
+          if (observer.error) throw observer.error;
+          if (isErrorInstance(error, WorkerOutputError) || !this.#journal.writable) throw error;
+          const recovery = activity.planRecovery(error, c.participants[agent]?.session_id);
+          observer.flush();
+          if (!alive()) return;
+          record(taskEvents.retrying, recovery);
+          if (!alive()) return;
+          observer.restart();
         } finally {
-          slot.runtime.detach(onEvent);
+          const retiring = runtime.detach(observer.receive);
+          if (retiring) {
+            try {
+              await retiring;
+            } catch (error) {
+              // An accepted cancellation still owns unverified process cleanup.
+              if (canPublishTaskOutcome(c, task)) this.#cleanupFailure(slot, c, owner, error);
+            }
+          }
         }
       }
     } finally {
       await activity.interrupting;
-      slot.running = false;
-      slot.output = null;
-      if (eventError || !this.log.writable) output.discard();
-      else flushOutput();
-      if (alive() && this.log.writable)
-        this.record(
-          c,
-          "agent.state",
-          { state: "waiting", inferred: false },
-          { agent: task.to, task_id: task.id },
-        );
-      if (alive() && this.log.writable) {
-        this.record(
-          c,
-          "metric.samples",
-          activity.samples(),
-          { agent: task.to, task_id: task.id },
-        );
-      }
-      if (alive() && this.log.writable) {
-        this.record(
-          c,
-          "metric.silence",
-          summarizeActivity(this.metrics[task.to]),
-          { agent: task.to, task_id: task.id },
-        );
-      }
+      slot.turn = null;
+      if (observer.error || !this.#journal.writable) observer.discard();
+      else observer.flush();
+      if (alive() && this.#journal.writable)
+        this.#publish(c, participantEvents.observed, { state: "waiting", inferred: false }, owner);
+      if (alive() && this.#journal.writable)
+        this.#publish(c, activitySamplesRecorded, activity.samples(), owner);
+      if (alive() && this.#journal.writable)
+        this.#publish(c, "metric.silence", this.#activityHistory.summary(agent), owner);
     }
   }
-  monitor(t = now()) {
-    for (const task of this.#scheduler.pending()) {
-      if (!this.log.writable) break;
-      const id = task.id;
-      const c = this.get(task.collab_id);
-      if (this.#scheduler.expire(id, t, this.#sessionBlocked(c, task))) {
-        this.#taskOutcomes.fail(c, task, "QUEUE_TIMEOUT");
-        void this.settleReviewer(c, task).catch(this.onBackgroundError);
+  monitor(t = activityTick()) {
+    if (!this.closed && this.#journal.writable) {
+      const now = Date.now();
+      for (const [id, pending] of this.#manifestRepairs) {
+        if (pending.after > now) continue;
+        this.#writeManifest(id, pending.delivery);
+        break;
       }
     }
-    const threshold = silenceThresholds(this.quietMs, this.metrics);
+    for (const { task, c, slot } of this.#queuedTasks("monitor")) {
+      if (this.#scheduler.expire(task.id, t, this.#workerReserved(slot))) {
+        this.#taskOutcomes.fail(c, task, "QUEUE_TIMEOUT");
+        void this.#settleReviewer(c, task).catch(this.#reportError);
+      }
+    }
+    const threshold = this.#activityHistory.thresholds(this.quietMs);
     for (const slot of this.#workerSlots.values()) {
-      if (!slot.running) continue;
-      const { task, activity } = slot;
+      if (this.closed) return;
+      const { task, turn } = slot;
+      if (!turn) continue;
+      const { activity } = turn;
       const c = this.get(task.collab_id);
       const current = () =>
-        slot.running && slot.activity === activity && taskInFlight(task) && canPublishTaskOutcome(c, task);
+        slot.turn === turn && taskInFlight(task) && canPublishTaskOutcome(c, task);
       if (!current()) continue;
       const owner = { agent: task.to, task_id: task.id };
-      if (this.log.writable) {
+      if (this.#journal.writable) {
         const inferred = activity.inferSilence(t, this.quietMs, () => threshold(task.to));
-        if (inferred) this.record(c, "agent.state", inferred, owner);
+        if (inferred) this.#publish(c, participantEvents.observed, inferred, owner);
       }
+      if (this.closed) return;
       if (!current()) continue;
       const hard = this.hardMs[task.to] ?? defaultHardTimeoutMs;
       const deadline = activity.interruptAtDeadline(t, hard, () =>
         slot.runtime.interruptAfterDeadline((error) => {
           if (!current()) return;
-          this.#markCleanupFailed(slot, error);
-          if (this.log.writable) this.record(c, processCleanupFailed, { error: error.message }, owner);
-          else this.onBackgroundError(error);
-        }).catch(this.onBackgroundError),
+          this.#cleanupFailure(slot, c, owner, error);
+        }).catch(this.#reportError),
       );
-      if (deadline && this.log.writable && current()) this.record(c, "agent.hard_limit", deadline, owner);
+      if (deadline && this.#journal.writable && current()) this.#publish(c, "agent.hard_limit", deadline, owner);
     }
   }
+  /** @param {string} id @param {string} [reason] @param {number} [epoch] */
   async stop(id, reason = "user", epoch) {
-    let c = this.get(id);
+    const c = this.get(id);
     if (isTerminalCollaboration(c.state)) {
       const recover = needsTerminalRecovery(c);
       if (c.state === "done" && !recover) throw new Error("Already completed");
@@ -1084,7 +812,7 @@ ${googleCollaborationRules}`
         this.cleanupCollaboration(c, c.state === "stopped");
       let handoff_error;
       if (!c.handoff || c.handoff_error) {
-        handoff_error = this.log.writable
+        handoff_error = this.#journal.writable
           ? this.tryHandoff(c)
           : c.handoff_error || "JOURNAL_UNAVAILABLE";
       }
@@ -1095,78 +823,50 @@ ${googleCollaborationRules}`
       };
     }
     if (epoch != null && c.epoch !== epoch) throw new Error("STALE_EPOCH");
-    const stopEpoch = ++c.epoch;
-    let persistence_error;
-    let stopEvent;
-    try {
-      // The durable terminal barrier precedes all process operations.
-      stopEvent = this.record(c, collaborationStopped, { reason });
-      for (const task of Object.values(c.tasks))
-        if (taskInFlight(task))
-          this.record(
-            c,
-            "task.cancelled",
-            { reason },
-            { task_id: task.id, agent: task.to },
-          );
-    } catch (error) {
-      // Storage failure cannot make the control path leave external processes running.
-      persistence_error = error.message;
-      this.#terminalFallbacks.set(id, {
-        ...this.#terminalFallbacks.get(id),
-        stop: stopEvent ?? {
-          type: collaborationStopped,
-          epoch: stopEpoch,
-          time: new Date().toISOString(),
-          data: { reason },
-        },
-      });
-      c = this.collabs.get(id) ?? c;
-      const cancelled = [];
-      this.#applyTerminalFallback(c, cancelled);
-      if (!stopEvent) this.emit("collaborationTerminal", id);
-      for (const task of cancelled) this.#notifyTaskWaiters(task.id, task);
-    }
+    const { current, persistence_error } = this.#terminal.stop(c, reason);
     this.#artifactOperations.cancelCollaboration(id, new Error("COLLABORATION_BARRIER"));
     this.#scheduler.dropCollaboration(id);
-    this.cleanupCollaboration(c);
-    const handoff_error = persistence_error ? undefined : this.tryHandoff(c);
+    this.cleanupCollaboration(current);
+    const handoff_error = persistence_error ? undefined : this.tryHandoff(current);
     return {
       state: "stopped",
-      epoch: c.epoch,
+      epoch: current.epoch,
       cleanup: "in_progress",
       ...(handoff_error ? { handoff_error } : {}),
       ...(persistence_error ? { persistence_error } : {}),
     };
   }
+  /** @param {Resident} c */
   tryHandoff(c) {
     try {
       const reference = this.#deliverables.writeHandoff(c);
-      this.record(c, "handoff.generated", reference);
-    } catch (error) {
+      this.#publish(c, handoffGenerated, reference);
+      return undefined;
+    } catch (reason) {
+      const error = asError(reason, "HANDOFF_WRITE_FAILED");
       try {
-        this.record(c, "handoff.failed", { error: error.message });
+        this.#publish(c, handoffFailed, { error: error.message });
       } catch (diagnosticError) {
         c.handoff_error = error.message;
-        this.onBackgroundError(diagnosticError);
+        this.#reportError(diagnosticError);
         throw error;
       }
       return error.message;
     }
   }
+  /** @param {[string, WorkerSlot][]} entries @param {boolean} interrupt */
   #retireWorkers(entries, interrupt) {
     return Promise.allSettled(
       entries.map(([key, slot]) => {
         slot.retirement ??= Promise.resolve()
           .then(async () => {
-            slot.output?.discard();
+            slot.turn?.observer.discard();
             try {
               await slot.runtime.terminate(interrupt);
             } catch (error) {
-              this.#markCleanupFailed(slot, error);
-              throw error;
+              throw this.#markCleanupFailed(slot, error);
             }
-            if (slot.task) this.#scheduler.release(slot.task.id);
+            this.#scheduler.release(slot.task.id);
             this.#workerSlots.delete(key);
           })
           .finally(() => { slot.retirement = null; });
@@ -1174,6 +874,7 @@ ${googleCollaborationRules}`
       }),
     );
   }
+  /** @param {Resident} c @param {boolean} [interrupt] */
   cleanupCollaboration(c, interrupt = true) {
     const current = this.#collaborationCleanups.get(c.id);
     if (current) return current;
@@ -1183,26 +884,7 @@ ${googleCollaborationRules}`
     // The terminal state or new epoch has already closed task output.
     const cleanup = this.#retireWorkers(jobs, interrupt).then((results) => {
       const errors = rejectionReasons(results);
-      const failures = errors.map((error) => error.message);
-      const data = { failures, verified: failures.length === 0 };
-      const previous = this.#terminalFallbacks.get(c.id);
-      if (previous?.cleanup) {
-        if (previous.stop) this.#terminalFallbacks.set(c.id, { stop: previous.stop });
-        else this.#terminalFallbacks.delete(c.id);
-      }
-      try {
-        this.record(c, processesTerminated, data);
-      } catch (error) {
-        this.#terminalFallbacks.set(c.id, {
-          ...this.#terminalFallbacks.get(c.id),
-          cleanup: {
-            type: processesTerminated,
-            epoch: c.epoch,
-            data: { ...data, persistence_error: error.message },
-          },
-        });
-        this.#applyTerminalFallback(this.collabs.get(c.id) ?? c);
-      }
+      this.#terminal.terminated(c, errors.map((error) => error.message));
       this.pump();
       return errors;
     });
@@ -1212,15 +894,51 @@ ${googleCollaborationRules}`
       .catch(() => {});
     return cleanup;
   }
-  async deliver({ collab_id, task_id, path, summary = "", shared = true, epoch }) {
+  /** @param {string} id @param {string} delivery */
+  #writeManifest(id, delivery) {
+    this.#manifestRepairs.delete(id);
+    try {
+      const current = this.get(id);
+      if (current.manifest_pending === undefined) return;
+      delivery = current.manifest_pending;
+      this.#deliverables.writeManifest(current);
+      this.#publish(current, manifestPublished, { delivery_id: delivery });
+    } catch (error) {
+      // The delivery is already durable. Defer this round behind other repairs.
+      this.#manifestRepairs.set(id, { delivery, after: Date.now() + 30_000 });
+      this.#reportError(error);
+    }
+  }
+  /**
+   * @param {{collab_id: string, task_id: TaskId, path: string, summary?: string, shared?: boolean,
+   *   epoch?: number, request_id?: string}} request
+   */
+  async deliver({ collab_id, task_id, path, summary = "", shared = true, epoch, request_id }) {
     const c = this.get(collab_id);
-    const activeEpoch = epoch ?? c.epoch;
-    this.assertLive(c, activeEpoch);
     const task = taskById(c.tasks, task_id);
-    if (!task) throw new Error("Unknown source task");
+    if (!task) {
+      this.assertLive(c, epoch ?? c.epoch);
+      throw new Error("Unknown source task");
+    }
+    // An owner can recover a durable receipt after the stop barrier. Scoped
+    // callers must pass the live grant check in RPC before reaching this read.
+    const activeEpoch = epoch ?? (isTerminalCollaboration(c.state) ? task.epoch : undefined) ?? c.epoch;
     const agent = task.to;
+    const key = requestReceipt(artifactDelivered, request_id, { collab_id, task_id, epoch: activeEpoch, path, summary, shared });
+    /** @param {JournalEvent} event */
+    const receipt = (event) => {
+      if (event.collab_id !== collab_id || event.task_id !== task_id || event.agent !== agent || event.epoch !== activeEpoch)
+        throw new Error("IDEMPOTENCY_CONFLICT");
+      return {
+        ...deliveredFile(event), event_id: event.id,
+        ...(this.#manifestRepairs.has(collab_id) ? { manifest_pending: true, notice: "交付已记录，文件清单待修复" } : {}),
+      };
+    };
+    const previous = key?.previous(this.#journal);
+    if (previous && !this.closed) return receipt(previous);
+    this.assertLive(c, activeEpoch);
     return this.#artifactOperations.deliver(collab_id, task_id, async ({ read, publish }) => {
-      const { artifact, assertCurrent } = await read((signal) => this.#deliverables.capture(c.cwd, path, { summary, shared, signal }));
+      const { artifact, assertCurrent } = await read((signal) => this.#deliverables.capture(workspaceDirectory(c), path, { summary, shared, signal }));
       return publish(() => {
         const validate = () => {
           const current = this.get(collab_id);
@@ -1231,22 +949,29 @@ ${googleCollaborationRules}`
           assertCurrent();
           return current;
         };
+        this.#assertAdmittedCommit(this.get(collab_id), activeEpoch);
+        const concurrent = key?.previous(this.#journal);
+        if (concurrent) return receipt(concurrent);
         let current = validate();
         if (current.state === "awaiting_review") {
           this.invalidateReview(current, "new_artifact", "active");
           current = validate();
         }
-        const event = this.record(current, artifactDelivered, artifact, { task_id, agent });
-        this.#deliverables.writeManifest(this.get(collab_id));
-        return { ...artifact, event_id: event.id };
+        const event = this.#publish(current, artifactDelivered, {
+          ...artifact, ...key?.fields, manifest_pending: true,
+        }, { task_id, agent, id: key?.id });
+        this.#writeManifest(collab_id, event.id);
+        return receipt(event);
       });
     });
   }
+  /** @param {Resident} c @param {number} epoch */
   #assertAdmittedCommit(c, epoch) {
     // An idle reload still settles work admitted before shutdown.
     if (this.#shutdownMode === "preserve") this.#assertCurrentEpoch(c, epoch);
     else this.assertLive(c, epoch);
   }
+  /** @param {{collab_id: string, artifact_id: string, epoch?: number}} request */
   async reviewArtifact({ collab_id, artifact_id, epoch }) {
     const c = this.get(collab_id);
     const activeEpoch = epoch ?? c.epoch;
@@ -1260,44 +985,65 @@ ${googleCollaborationRules}`
       return publish(() => {
         const current = this.get(collab_id);
         this.#assertAdmittedCommit(current, activeEpoch);
-        if (!latestArtifacts(current.artifacts).some((item) => item.event_id === artifact_id))
+        if (!latestArtifacts(current.artifacts).some((item) => sameArtifactVersion(item, artifact)))
           throw new Error("ARTIFACT_VERSION_STALE");
         assertCurrent();
-        if (!current.artifact_reviews?.[artifact_id])
-          this.record(current, artifactReviewed, { artifact_id, sha256: artifact.sha256 });
+        if (!hasArtifactReview(current, artifact_id))
+          this.#publish(current, artifactReviewed, { artifact_id, sha256: artifact.sha256 });
         return { artifact_id, state: current.state, accepted: true };
       });
     });
   }
-  reportCompletion({ collab_id, task_id, summary, artifacts = [], epoch }) {
+  /** @param {ReportRequest} report */
+  #reportTarget({ collab_id, epoch, text }) {
     const c = this.get(collab_id);
-    const activeEpoch = epoch ?? c.epoch;
-    this.assertLive(c, activeEpoch);
-    const task = taskById(c.tasks, task_id);
-    if (!task || !taskInFlight(task) || task.message_type === "review")
-      throw new Error("NO_ACTIVE_WORK_TASK");
-    const declared = artifacts.every(({ path, sha256 }) => c.artifacts.some(
-      (artifact) => artifact.source_task === task_id && artifact.path === path && artifact.sha256 === sha256,
-    ));
-    if (!declared) {
-      const deliveries = this.#artifactOperations.deliveryPublications(c.id, task_id);
-      if (deliveries.length)
-        return Promise.all(deliveries).then(() => this.reportCompletion({ collab_id, task_id, summary, artifacts, epoch: activeEpoch }));
-      throw new Error("Artifact must be declared by this task first");
-    }
-    this.record(
-      c,
-      taskCompletionReported,
-      { summary, artifacts },
-      { task_id, agent: task.to },
-    );
-    return { state: c.state, task_id, reported: true };
+    this.assertLive(c, epoch ?? c.epoch);
+    if (typeof text !== "string") throw new Error("INVALID_REPORT_TEXT");
+    return c;
   }
+  /** @param {ReportRequest} report */
+  recordDecision({ collab_id, epoch, text }) {
+    const c = this.#reportTarget({ collab_id, epoch, text });
+    this.#publish(c, decisionRecorded, { text: text.slice(0, 2000) });
+    return { ok: true };
+  }
+  /** @param {ReportRequest & Pick<EventOptions, "agent"> & {task_id?: TaskId | null}} report */
+  reportProgress({ collab_id, epoch, text, agent, task_id }) {
+    const c = this.#reportTarget({ collab_id, epoch, text });
+    if (agent != null && typeof agent !== "string") throw new Error("INVALID_REPORT_AGENT");
+    this.#publish(c, participantEvents.progress, {
+      text: text.slice(0, 500), self_reported: true,
+    }, { agent, task_id });
+    return { ok: true };
+  }
+  /** @param {CompletionRequest & {task_id: TaskId}} request */
+  reportCompletion({ collab_id, task_id, summary, artifacts = [], epoch }) {
+    const report = captureCompletion(summary, artifacts);
+    /** @returns {TaskReport | Promise<TaskReport>} */
+    const attempt = () => {
+      const c = this.get(collab_id);
+      epoch ??= c.epoch;
+      this.assertLive(c, epoch);
+      const task = taskById(c.tasks, task_id);
+      if (!task || !taskInFlight(task) || task.message_type === "review")
+        throw new Error("NO_ACTIVE_WORK_TASK");
+      if (report.artifacts.length &&
+          !filesDelivered(report.artifacts, c.artifacts.filter((file) => file.source_task === task_id))) {
+        const deliveries = this.#artifactOperations.deliveryPublications(c.id, task_id);
+        if (deliveries.length) return Promise.all(deliveries).then(attempt);
+        throw new Error("Artifact must be declared by this task first");
+      }
+      this.#publish(c, taskCompletionReported, report, { task_id, agent: task.to });
+      return { state: c.state, task_id, reported: true };
+    };
+    return attempt();
+  }
+  /** @param {Resident} c @param {string} reason @param {"active" | "needs_work"} state */
   invalidateReview(c, reason, state) {
     if (c.state !== "awaiting_review") return;
     const reviewTask = taskById(c.tasks, c.review_task_id);
     const reviewId = c.review_id;
-    this.record(c, "review.invalidated", {
+    this.#publish(c, reviewEvents.invalidated, {
       reason,
       state,
       review_id: reviewId,
@@ -1305,47 +1051,49 @@ ${googleCollaborationRules}`
     this.#artifactOperations.cancelReview(c.id, reviewId, new Error("STALE_REVIEW"));
     if (reviewTask?.state === "queued") {
       this.#scheduler.drop(reviewTask.id);
-      this.record(
+      this.#publish(
         c,
-        "task.cancelled",
+        taskEvents.cancelled,
         { reason },
         { task_id: reviewTask.id, agent: reviewTask.to },
       );
     }
   }
+  /** @param {CompletionRequest} request */
   complete({ collab_id, summary, artifacts = [], epoch }) {
-    const c = this.get(collab_id);
-    const activeEpoch = epoch ?? c.epoch;
-    this.assertLive(c, activeEpoch);
-    const status = completionStatus(c.tasks);
-    if (status.pending) throw new Error("TASKS_STILL_RUNNING");
-    if (status.failed.length) throw new Error("FAILED_TASKS_NEED_RETRY");
-    if (!status.ready) throw new Error("NO_COMPLETED_WORK");
-    const deliveries = this.#artifactOperations.deliveryPublications(c.id);
-    if (deliveries.length)
-      return Promise.all(deliveries).then(() => this.complete({ collab_id, summary, artifacts, epoch: activeEpoch }));
-    if (c.state === "awaiting_review")
-      return { state: c.state, review_id: c.review_id };
-    const latest = latestArtifacts(c.artifacts);
-    for (const a of artifacts)
-      if (!latest.some((x) => x.path === a.path && x.sha256 === a.sha256))
+    const submission = captureCompletion(summary, artifacts);
+    /** @returns {ReviewReceipt | Promise<ReviewReceipt>} */
+    const attempt = () => {
+      const c = this.get(collab_id);
+      epoch ??= c.epoch;
+      this.assertLive(c, epoch);
+      const status = completionStatus(c.tasks);
+      if (status.pending) throw new Error("TASKS_STILL_RUNNING");
+      if (status.failed.length) throw new Error("FAILED_TASKS_NEED_RETRY");
+      if (!status.ready) throw new Error("NO_COMPLETED_WORK");
+      const deliveries = this.#artifactOperations.deliveryPublications(c.id);
+      if (deliveries.length) return Promise.all(deliveries).then(attempt);
+      if (c.state === "awaiting_review")
+        return { state: c.state, review_id: c.review_id };
+      if (!filesDelivered(submission.artifacts, latestArtifacts(c.artifacts)))
         throw new Error("Artifact must match the latest delivery");
-    const automaticReview = c.reviewer !== "user";
-    if (automaticReview) this.#submittingReviewerRequests.add(c.id);
-    try {
-      const requested = this.record(c, "review.requested", {
-        summary,
-        artifacts,
-        reviewer: c.reviewer,
-      });
-      if (automaticReview) this.#requestReviewer(c.id, requested.id);
-    } finally {
-      this.#submittingReviewerRequests.delete(c.id);
-    }
-    const current = this.get(c.id);
-    return { state: current.state, review_id: current.review_id };
+      const automaticReview = c.reviewer !== "user";
+      if (automaticReview) this.#assertAdmission(c, epoch);
+      if (automaticReview) this.#submittingReviewerRequests.add(c.id);
+      try {
+        const requested = this.#publish(c, reviewEvents.requested, { ...submission, reviewer: c.reviewer });
+        if (automaticReview) this.#requestReviewer(c.id, requested.id);
+      } finally {
+        this.#submittingReviewerRequests.delete(c.id);
+      }
+      const current = this.get(c.id);
+      return { state: current.state, review_id: current.review_id };
+    };
+    return attempt();
   }
+  /** @param {string} id @param {string} reviewId */
   #requestReviewer(id, reviewId) {
+    if (this.#cancelling()) return;
     const c = this.get(id);
     if (
       !this.#matchesReview(c, reviewId) ||
@@ -1354,24 +1102,25 @@ ${googleCollaborationRules}`
     )
       return;
     try {
-      this.send({
-        collab_id: c.id,
-        from: "bridge",
-        to: c.reviewer,
-        type: "review",
-        body: `You are the designated reviewer. Verify the goal, actual task results and artifact hashes before deciding. Goal: ${c.goal}\nSubmission: ${JSON.stringify(c.review)}\nArtifacts: ${JSON.stringify(c.artifacts)}\nTask results: ${JSON.stringify(Object.values(c.tasks).map((t) => ({ id: t.id, state: t.state, summary: t.summary, result_ref: t.result_ref })))}\nCall mesh_review with accept=true only when verified, otherwise accept=false with concrete feedback. Do not delegate or call complete.`,
-      }, { reviewId });
-    } catch (error) {
+      this.send(reviewerAssignment(c), { reviewId });
+    } catch (reason) {
+      const error = asError(reason, "REVIEW_DISPATCH_FAILED");
+      if (this.#cancelling()) return;
       const current = this.get(id);
       if (this.#matchesReview(current, reviewId))
         this.invalidateReview(current, error.message, "needs_work");
     }
   }
+  /** @param {Resident} collaboration @param {string | undefined} reviewId */
   #matchesReview(collaboration, reviewId) {
     return collaboration.state === "awaiting_review" && collaboration.review_id === reviewId;
   }
-  async settleReviewer(c, task) {
+  /** @param {Resident} c @param {ScheduledTask} task */
+  async #settleReviewer(c, task) {
     if (task.id !== c.review_task_id || c.state !== "awaiting_review") return;
+    // A timeout may already have admitted a preserving reload. Only cancellation
+    // or a failed journal prevents this reviewer from settling its own request.
+    if (this.#cancelling() || !this.#journal.writable) return;
     if (task.state !== "completed" || !c.pending_decision) {
       this.invalidateReview(
         c,
@@ -1380,11 +1129,23 @@ ${googleCollaborationRules}`
       );
       return;
     }
-    const { review_id, epoch } = c;
-    const settlement = this.review({ collab_id: c.id, ...c.pending_decision }).catch((error) => {
-      if (this.#shutdownMode === "cancel" || !this.log.writable) return;
-      const current = this.get(c.id);
-      if (current.epoch === epoch && current.review_id === review_id && current.review_task_id === task.id)
+    const { id, review_id, epoch } = c;
+    // Replayed decision fields are evidence for this request. The engine
+    // owns the target, epoch and artifact set, even for older event shapes.
+    const vote = c.pending_decision;
+    if (typeof vote.accept !== "boolean") {
+      this.invalidateReview(c, "REVIEW_DECISION_REQUIRED", "needs_work");
+      return;
+    }
+    const settlement = this.review({
+      collab_id: id, epoch,
+      accept: vote.accept, feedback: vote.feedback, reviewer: vote.reviewer,
+      review_id: vote.review_id, task_id: vote.task_id,
+    }).catch((reason) => {
+      const error = asError(reason, "REVIEW_SETTLEMENT_FAILED");
+      if (this.#cancelling() || !this.#journal.writable) return;
+      const current = this.get(id);
+      if (current.epoch === epoch && this.#matchesReview(current, review_id) && current.review_task_id === task.id)
         this.invalidateReview(current, error.message, "needs_work");
     });
     this.#settlingReviewers.add(settlement);
@@ -1394,6 +1155,7 @@ ${googleCollaborationRules}`
       this.#settlingReviewers.delete(settlement);
     }
   }
+  /** @param {ReviewRequest} request @returns {Promise<ReviewResult>} */
   async review({
     collab_id,
     accept,
@@ -1408,18 +1170,19 @@ ${googleCollaborationRules}`
     this.assertLive(c, activeEpoch);
     if (this.#publishingReviews.has(c.id)) throw new Error("STALE_REVIEW");
     if (
-      (review_id && review_id !== c.review_id) ||
-      (task_id && task_id !== c.review_task_id)
+      (review_id !== undefined && review_id !== c.review_id) ||
+      (task_id !== undefined && task_id !== c.review_task_id)
     )
       throw new Error("STALE_REVIEW");
     if (c.state !== "awaiting_review") throw new Error("Review not pending");
     if (reviewer !== c.reviewer) throw new Error("REVIEWER_MISMATCH");
     if (typeof accept !== "boolean")
       throw new Error("REVIEW_DECISION_REQUIRED");
+    if (typeof feedback !== "string") throw new Error("INVALID_REVIEW_FEEDBACK");
     if (!completionStatus(c.tasks).ready) throw new Error("WORK_NOT_COMPLETE");
     const reviewerTask = taskById(c.tasks, c.review_task_id);
     if (reviewerTask && taskInFlight(reviewerTask)) {
-      this.record(c, "review.decision_pending", {
+      this.#publish(c, reviewEvents.decisionPending, {
         accept,
         feedback,
         reviewer,
@@ -1445,13 +1208,14 @@ ${googleCollaborationRules}`
       return publish(() => {
         const current = this.#reviewSubmission(collab_id, activeEpoch, submission);
         const latest = latestArtifacts(current.artifacts);
-        if (latest.length !== artifacts.length || latest.some((item, index) => item.event_id !== artifacts[index].event_id))
+        if (latest.length !== artifacts.length || latest.some((item, index) => !sameArtifactVersion(item, artifacts[index])))
           throw new Error("STALE_REVIEW");
         for (const check of checks) check();
         return this.#publishReview(current, decision, activeEpoch);
       });
     });
   }
+  /** @param {string} id @param {number} epoch @param {{id?: string, task?: string}} submission */
   #reviewSubmission(id, epoch, submission) {
     const current = this.get(id);
     this.#assertAdmittedCommit(current, epoch);
@@ -1460,17 +1224,22 @@ ${googleCollaborationRules}`
     if (!completionStatus(current.tasks).ready) throw new Error("WORK_NOT_COMPLETE");
     return current;
   }
+  /**
+   * @param {Resident} c
+   * @param {ReviewDecision & {accept: boolean, reviewer: string, feedback: string, artifact_ids: string[]}} decision
+   * @param {number} epoch
+   */
   async #publishReview(c, decision, epoch) {
     const { accept } = decision;
     let cleanup;
     this.#publishingReviews.add(c.id);
     try {
-      this.record(c, "review.recorded", decision);
+      this.#publish(c, reviewEvents.recorded, decision);
       c = this.get(c.id);
       this.#assertAdmittedCommit(c, epoch);
       if (c.state !== "awaiting_review" || c.review_id !== undefined)
         throw new Error("STALE_REVIEW");
-      this.record(c, "collaboration.state", {
+      this.#publish(c, collaborationStateChanged, {
         state: accept ? "done" : "needs_work",
         ...(accept ? { cleanup_pending: true } : {}),
       });
@@ -1481,7 +1250,7 @@ ${googleCollaborationRules}`
       }
     } catch (error) {
       if (accept && c.state === "done")
-        await (cleanup ?? this.cleanupCollaboration(c, false)).catch(this.onBackgroundError);
+        await (cleanup ?? this.cleanupCollaboration(c, false)).catch(this.#reportError);
       throw error;
     } finally {
       this.#publishingReviews.delete(c.id);
@@ -1489,84 +1258,51 @@ ${googleCollaborationRules}`
     if (cleanup) await cleanup;
     return { state: c.state };
   }
-  check(id) {
-    const collabId = this.log.taskCollaboration(id);
+  // The queue event determines ownership. Older task payloads can
+  // omit or contradict it, so return the owner alongside the live task.
+  /** @template {TaskId} Id @param {Id} id */
+  resolveTask(id) {
+    if (!isTaskId(id)) throw new Error("TASK_NOT_FOUND");
+    const collabId = this.#journal.taskCollaboration(id);
     if (collabId == null) throw new Error("TASK_NOT_FOUND");
-    const collaboration = this.collabs.get(collabId) ?? this.get(collabId);
+    const collaboration = this.#residents.peek(collabId) ?? this.get(collabId);
     const task = taskById(collaboration.tasks, id);
-    if (!task || task.id !== id) throw new Error("TASK_NOT_FOUND");
-    return task;
+    if (!task) throw new Error("TASK_NOT_FOUND");
+    return { collabId, task };
   }
-  #taskReadyToReturn(id, task) {
-    return !taskInFlight(task) &&
-      (task.state === "cancelled" || !this.#scheduler.isRunning(id));
+  /** @template {TaskId} Id @param {Id} id */
+  check(id) {
+    return this.resolveTask(id).task;
   }
-  #notifyTaskWaiters(id, transitionedTask) {
-    const waiters = this.#taskWaiters.get(id);
-    if (!waiters) return;
-    const task = transitionedTask ?? this.check(id);
-    if (this.#taskReadyToReturn(id, task))
-      for (const finish of waiters) finish(task);
-  }
-  async wait(id, ms = 1000, { signal } = {}) {
-    signal?.throwIfAborted();
-    const task = this.check(id);
-    if (this.#taskReadyToReturn(id, task)) return task;
-    return new Promise((resolve, reject) => {
-      const waiters = this.#taskWaiters.get(id) ?? new Set();
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        waiters.delete(finish);
-        if (!waiters.size) this.#taskWaiters.delete(id);
-      };
-      const finish = (current) => {
-        cleanup();
-        resolve(current);
-      };
-      const onAbort = () => {
-        cleanup();
-        reject(signal.reason);
-      };
-      const timer = setTimeout(() => {
-        try {
-          finish(this.check(id));
-        } catch (error) {
-          cleanup();
-          reject(error);
-        }
-      }, Math.min(Math.max(ms, 0), 10000));
-      waiters.add(finish);
-      this.#taskWaiters.set(id, waiters);
-      signal?.addEventListener("abort", onAbort, { once: true });
-    });
+  /** @param {TaskId} id @param {number} [ms] @param {{signal?: AbortSignal}} [options] */
+  wait(id, ms, options) {
+    return this.#taskWaiters.wait(id, ms, options);
   }
   snapshot() {
+    const page = this.collaborations({ limit: maxCollaborationPageSize });
+    /** @type {Map<string, import("../projection").DirectoryEntry | import("../projection").ProjectedCollaboration>} */
+    const rounds = new Map(page.items.map((round) => [round.id, round]));
+    for (const round of this.#residents.values()) rounds.set(round.id, round);
+    // Keep live task identities inside the engine. In-process readers need the
+    // same isolation that the RPC response gets from serialization.
     return {
-      projects: [...this.projects.values()],
-      collaborations: [
-        ...new Map(
-          [
-            ...this.collaborations({ limit: maxCollaborationPageSize }).items,
-            ...this.collabs.values(),
-          ].map((c) => [c.id, c]),
-        ).values(),
-      ],
-      cursor: this.log.lastSeq,
-      metrics: this.metrics,
+      projects: this.#creation.projects(),
+      collaborations: structuredClone([...rounds.values()]),
+      cursor: this.#journal.lastSeq,
+      metrics: this.#activityHistory.snapshot(),
     };
   }
   #preserveShutdownBlocked() {
-    return this.#startingCollaborations > 0 ||
-      Boolean(this.#admittingCollaboration &&
-        !this.#collaborationCleanups.has(this.#admittingCollaboration)) ||
+    return this.#creation.starting ||
+      Boolean(this.#admission.activeCollaboration &&
+        !this.#collaborationCleanups.has(this.#admission.activeCollaboration)) ||
       [...this.#submittingReviewerRequests].some((id) => !this.#collaborationCleanups.has(id)) ||
       [...this.#workerSlots.values()].some((slot) =>
         slot.cleanupFailure ||
         (this.#scheduler.hasReservation(slot.task.id) &&
           !this.#collaborationCleanups.has(slot.task.collab_id))
       ) ||
-      [...this.collabs.values()].some(({ tasks }) =>
+      [...this.#residents.values()].some(({ tasks }) =>
         Object.values(tasks).some(taskInFlight),
       );
   }
@@ -1578,20 +1314,50 @@ ${googleCollaborationRules}`
       this.#shutdownMode ??= "preserve";
     } else {
       this.#shutdownMode = "cancel";
-      this.#artifactOperations.cancelAll(new Error("BRIDGE_RELOADING"));
     }
-    this.#upstreamReadLifetime.abort(new Error("BRIDGE_RELOADING"));
+    clearInterval(this.#timer);
+    if (!preserve) this.#artifactOperations.cancelAll(new Error("BRIDGE_RELOADING"));
+    this.#creation.cancelReads();
+  }
+  /** @param {unknown[]} failures */
+  #cancellationTargets(failures) {
+    // Snapshot IDs before get() changes residency. Keep first-seen order and
+    // remember which terminal rounds still own sessions that need retirement.
+    /** @type {Map<string | null, boolean>} */
+    const targets = new Map();
+    try {
+      for (const id of this.#journal.liveCollaborations()) targets.set(id, false);
+    } catch (error) {
+      failures.push(error);
+    }
+    for (const id of this.#residents.ids()) targets.set(id, false);
+    for (const { task } of this.#workerSlots.values()) targets.set(task.collab_id, true);
+    return targets;
+  }
+  // Capture cleanup synchronously. It may settle and leave the map before
+  // the stop receipt arrives, even when that receipt ultimately rejects.
+  /** @param {Resident} c @param {boolean} hasWorker @param {Set<Promise<Error[]>>} cleanups */
+  #stopForShutdown(c, hasWorker, cleanups) {
+    if (isTerminalCollaboration(c.state)) {
+      if (hasWorker) cleanups.add(this.cleanupCollaboration(c, c.state === "stopped"));
+      return;
+    }
+    const stopping = this.stop(c.id, "bridge_shutdown", c.epoch);
+    const cleanup = this.#collaborationCleanups.get(c.id);
+    if (cleanup) cleanups.add(cleanup);
+    return stopping;
   }
   async destroy({ preserve = false } = {}) {
     this.prepareShutdown(preserve);
-    clearInterval(this.timer);
+    /** @type {unknown[]} */
     const failures = [];
     const cleanups = new Set(this.#collaborationCleanups.values());
+    let remainingWorkers;
     if (preserve) {
-      let finishing = [...this.#artifactOperations.pending(), ...this.#settlingReviewers];
-      while (finishing.length) {
+      for (;;) {
+        const finishing = [...this.#artifactOperations.pending(), ...this.#settlingReviewers];
+        if (!finishing.length) break;
         await Promise.allSettled(finishing);
-        finishing = [...this.#artifactOperations.pending(), ...this.#settlingReviewers];
       }
       // A stop already owns its adapter until its termination is verified.
       for (const cleanup of this.#collaborationCleanups.values()) cleanups.add(cleanup);
@@ -1602,59 +1368,43 @@ ${googleCollaborationRules}`
           if (slot.cleanupFailure) failures.push(slot.cleanupFailure);
       }
       // Retire idle sessions independently of a failed or still-owned worker.
-      const idleWorkers = [...this.#workerSlots].filter(
+      remainingWorkers = [...this.#workerSlots].filter(
         ([, slot]) => !slot.cleanupFailure && !this.#scheduler.hasReservation(slot.task.id),
       );
-      const retired = await this.#retireWorkers(idleWorkers, false);
-      failures.push(...rejectionReasons(retired));
     } else {
-      const ids = new Set();
-      try {
-        for (const id of this.log.liveCollaborations()) ids.add(id);
-      } catch (error) {
-        failures.push(error);
-      }
-      for (const id of this.collabs.keys()) ids.add(id);
-      const workerIds = new Set([...this.#workerSlots.values()]
-        .map((slot) => slot.task.collab_id));
-      for (const id of workerIds) ids.add(id);
+      /** @type {Set<string | null>} */
       const unreadable = new Set();
-      for (const id of ids) {
-        let c;
+      for (const [id, hasWorker] of this.#cancellationTargets(failures)) {
+        let round;
         try {
-          c = this.get(id);
+          round = this.get(id);
+          const stopping = this.#stopForShutdown(round, hasWorker, cleanups);
+          if (stopping) await stopping;
         } catch (error) {
           failures.push(error);
-          unreadable.add(id);
-          continue;
-        }
-        try {
-          if (!isTerminalCollaboration(c.state)) {
-            const stopping = this.stop(c.id, "bridge_shutdown", c.epoch);
-            const cleaning = this.#collaborationCleanups.get(c.id);
-            if (cleaning) cleanups.add(cleaning);
-            await stopping;
-          } else if (workerIds.has(id)) {
-            cleanups.add(this.cleanupCollaboration(c, c.state === "stopped"));
-          }
-        } catch (error) {
-          failures.push(error);
+          // A failed stop still owns its cleanup. Only a failed read leaves
+          // a worker that must be retired directly below.
+          if (!round) unreadable.add(id);
         }
       }
       // An evicted idle session can outlive its readable collaboration snapshot.
-      const retired = await this.#retireWorkers(
-        [...this.#workerSlots].filter(([, slot]) => unreadable.has(slot.task.collab_id)),
-        true,
+      remainingWorkers = [...this.#workerSlots].filter(
+        ([, slot]) => unreadable.has(slot.task.collab_id),
       );
-      failures.push(...rejectionReasons(retired));
     }
+    const retired = await this.#retireWorkers(remainingWorkers, !preserve);
+    failures.push(...rejectionReasons(retired));
     for (const cleanup of this.#collaborationCleanups.values()) cleanups.add(cleanup);
     for (const result of await Promise.allSettled([...cleanups])) {
       if (result.status === "rejected") failures.push(result.reason);
       else failures.push(...result.value);
     }
-    const [first, ...later] = new Set(failures);
-    for (const error of later) this.onBackgroundError(error);
-    if (failures.length) throw first;
+    // Keep the first failure by identity and report each remaining cause
+    // once. Even an opaque rejection must reach the daemon as an error.
+    const [first, ...later] = Array.from(new Set(failures), (reason) =>
+      asError(reason, "BRIDGE_CLEANUP_FAILED"),
+    );
+    for (const error of later) this.#reportError(error);
+    if (first) throw first;
   }
 }

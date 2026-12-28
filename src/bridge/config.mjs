@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { hardTimeouts } from "./agents.mjs";
+import { hardTimeouts, isWorkerKind } from "./agents.mjs";
 
 const schedulerOptions = {
   maxConcurrent: { initial: 4, min: 1, max: 16 },
@@ -9,41 +9,53 @@ const schedulerOptions = {
   quietMs: { initial: 10000, min: 100, max: 3600000 },
 };
 
+/** @typedef {Record<keyof typeof schedulerOptions, number>} SchedulerSettings */
+/** @typedef {Partial<SchedulerSettings> & { hardMs?: Record<import("./agents.mjs").WorkerKind, number> }} BridgeSettings */
+
+const schedulerKeys = /** @type {(keyof typeof schedulerOptions)[]} */ (Object.keys(schedulerOptions));
 export const schedulerDefaults = Object.freeze(
-  Object.fromEntries(
-    Object.entries(schedulerOptions).map(([name, { initial }]) => [
-      name,
-      initial,
-    ]),
+  /** @type {SchedulerSettings} */ (
+    Object.fromEntries(schedulerKeys.map((key) => [key, schedulerOptions[key].initial]))
   ),
 );
 
+/**
+ * @param {unknown} value
+ * @param {number} min
+ * @param {number} max
+ * @param {string} error
+ */
+function checkedLimit(value, min, max, error) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max)
+    throw new Error(error);
+  return value;
+}
+
+/**
+ * @param {string} home
+ * @returns {BridgeSettings}
+ */
 export function loadConfig(home) {
   const path = join(home, "config.json");
   if (!existsSync(path)) return {};
+  /** @type {Record<string, unknown>} */
   const raw = JSON.parse(readFileSync(path, "utf8"));
+  /** @type {BridgeSettings} */
   const out = {};
-  for (const [key, { min, max }] of Object.entries(schedulerOptions)) {
+  for (const key of schedulerKeys) {
     const value = raw[key];
-    if (value != null) {
-      if (!Number.isSafeInteger(value) || value < min || value > max)
-        throw new Error(`Invalid config: ${key}`);
-      out[key] = value;
-    }
+    if (value == null) continue;
+    const { min, max } = schedulerOptions[key];
+    out[key] = checkedLimit(value, min, max, `Invalid config: ${key}`);
   }
   if (raw.hardMs) {
     out.hardMs = { ...hardTimeouts };
-    for (const [k, v] of Object.entries(raw.hardMs)) {
+    for (const [key, value] of Object.entries(raw.hardMs)) {
       // Existing configurations may still have a timeout for the retired worker.
-      if (k === "gemini") continue;
-      if (
-        !Object.hasOwn(out.hardMs, k) ||
-        !Number.isSafeInteger(v) ||
-        v < 1000 ||
-        v > 86400000
-      )
-        throw new Error(`Invalid hardMs.${k}`);
-      out.hardMs[k] = v;
+      if (key === "gemini") continue;
+      const error = `Invalid hardMs.${key}`;
+      if (!isWorkerKind(key)) throw new Error(error);
+      out.hardMs[key] = checkedLimit(value, 1000, 86400000, error);
     }
   }
   return out;

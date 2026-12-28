@@ -1,17 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import { fakeCliSpec } from "./fixtures/fake-cli.mjs";
 import { createAdapter } from "../src/bridge/adapters/index.mjs";
-import { workerKinds } from "../src/bridge/agents.mjs";
+import { isWorkerKind, workerKinds } from "../src/bridge/agents.mjs";
 import { discover } from "../src/bridge/discover.mjs";
 import { createModelCatalog } from "../src/bridge/execution-options.mjs";
 
-const spec = {
-  command: process.execPath,
-  args: [resolve("tests/fixtures/fake-cli.mjs")],
-  available: true,
-};
 const cwd = process.cwd();
+
+test("worker membership does not coerce data or admit roles and inherited keys", () => {
+  for (const worker of workerKinds) assert.equal(isWorkerKind(worker), true);
+  for (const other of ["user", "reviewer", "auto", "gemini", "__proto__", "constructor", null, ["kimi"], { toString: () => "dsh" }])
+    assert.equal(isWorkerKind(other), false);
+});
 
 test("Gemini CLI is no longer discoverable or selectable as a worker", async () => {
   assert.equal(Object.hasOwn(discover(), "gemini"), false);
@@ -21,7 +22,7 @@ test("Gemini CLI is no longer discoverable or selectable as a worker", async () 
 
 test("Antigravity supports ACP load and excludes replayed history from new output", async (t) => {
   const specs = {
-    antigravity: { ...spec, args: [...spec.args, "--fake-load-session"] },
+    antigravity: fakeCliSpec("--fake-load-session"),
   };
   const catalog = await createModelCatalog().query({
     to: "antigravity",
@@ -70,7 +71,7 @@ test("Antigravity supports ACP load and excludes replayed history from new outpu
 });
 
 test("Antigravity cannot bind a different session during recovery", async (t) => {
-  const adapter = createAdapter("antigravity", { specs: { antigravity: spec } });
+  const adapter = createAdapter("antigravity", { specs: { antigravity: fakeCliSpec() } });
   t.after(() => adapter.destroy());
   await assert.rejects(
     adapter.start({

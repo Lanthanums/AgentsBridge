@@ -1,6 +1,9 @@
+import { cliEvents, taskOutputBatch } from "./task-events.mjs";
+
 const FLUSH_INTERVAL_MS = 80;
 const MAX_BATCH_BYTES = 65536;
 const MAX_NATIVE_EVENTS = 128;
+/** @type {ReadonlySet<unknown>} */
 const messageDeltas = new Set([
   "item/agentMessage/delta",
   "item/commandExecution/outputDelta",
@@ -9,7 +12,16 @@ const messageDeltas = new Set([
   "thinking",
   "assistant",
 ]);
+/** @type {ReadonlySet<unknown>} */
 const sessionDeltas = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+
+/**
+ * @typedef {{
+ *   isLive(): boolean,
+ *   record(type: string, data: Record<string, unknown>): void,
+ *   blob(value: unknown, suffix?: "json" | "jsonl"): import("../projection").ContentIdentity
+ * }} OutputSink
+ */
 
 // One task owns a batch across its adapter attempts. The engine owns its epoch.
 export class TaskOutput {
@@ -17,12 +29,16 @@ export class TaskOutput {
   #record;
   #blob;
   #onScheduledError;
-  #timer = null;
+  /** @type {NodeJS.Timeout | undefined} */
+  #timer;
+  /** @type {string[]} */
   #text = [];
   #textBytes = 0;
+  /** @type {string[]} */
   #native = [];
   #nativeBytes = 0;
 
+  /** @param {OutputSink & {onScheduledError(error: unknown): void}} options */
   constructor({ isLive, record, blob, onScheduledError }) {
     this.#isLive = isLive;
     this.#record = record;
@@ -30,15 +46,14 @@ export class TaskOutput {
     this.#onScheduledError = onScheduledError;
   }
 
+  /** @param {import("./agents.mjs").WorkerPayloads["native"]} data */
   native(data) {
     const type = data.method || data.type;
-    if (
-      !messageDeltas.has(type) &&
-      !sessionDeltas.has(data.params?.update?.sessionUpdate)
-    ) {
+    const params = /** @type {{update?: {sessionUpdate?: unknown}} | undefined} */ (data.params);
+    if (!messageDeltas.has(type) && !sessionDeltas.has(params?.update?.sessionUpdate)) {
       if (!this.#isLive()) return;
       const ref = this.#blob(data, "json");
-      this.#record("cli.event", { native_type: type, ref });
+      this.#record(cliEvents.event, { native_type: type, ref });
       return;
     }
     const raw = JSON.stringify(data);
@@ -50,6 +65,7 @@ export class TaskOutput {
     );
   }
 
+  /** @param {string} text */
   text(text) {
     const fragment = "" + (text || "");
     if (fragment) {
@@ -62,6 +78,7 @@ export class TaskOutput {
     this.#schedule(this.#textBytes >= MAX_BATCH_BYTES);
   }
 
+  /** @param {boolean} full */
   #schedule(full) {
     if (full) this.flush();
     else if (!this.#timer)
@@ -76,7 +93,7 @@ export class TaskOutput {
 
   discard() {
     clearTimeout(this.#timer);
-    this.#timer = null;
+    this.#timer = undefined;
     this.#text = [];
     this.#textBytes = 0;
     this.#native = [];
@@ -90,12 +107,12 @@ export class TaskOutput {
     if (!this.#isLive()) return;
     if (raw.length) {
       const ref = this.#blob(raw.join("\n") + "\n", "jsonl");
-      this.#record("cli.batch", { count: raw.length, ref });
+      this.#record(cliEvents.batch, { count: raw.length, ref });
     }
     if (fragments.length && this.#isLive()) {
       const text = fragments.join("");
       const ref = this.#blob(text);
-      this.#record("output.batch", { summary: text.slice(-300), ref });
+      this.#record(taskOutputBatch, { summary: text.slice(-300), ref });
     }
   }
 }

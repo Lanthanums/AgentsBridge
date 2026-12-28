@@ -1,51 +1,100 @@
-import { mkdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { cliProbeWorkspace as cwd } from "./cli-probe-run.mjs";
+import { discover } from "../src/bridge/discover.mjs";
+import { cliCapabilitiesPendingName, withAssetLock } from "./asset-publication.mjs";
 import {
+  changedCliError,
   cliCapabilitiesPath,
+  cliFingerprint,
+  hasVerificationClaim,
   readCliCapabilities,
 } from "../src/bridge/probed.mjs";
 import { publishFile } from "../src/bridge/file-publication.mjs";
+import { isWorkerKind } from "../src/bridge/agents.mjs";
+import { isJsonObject } from "../src/bridge/json-object.mjs";
 
-export const cliCapabilitiesPendingName = ".cli-capabilities.pending";
+/**
+ * @typedef {import("../src/bridge/agents.mjs").WorkerKind} WorkerKind
+ * @typedef {{verified: true, fingerprint: string, probed_at: string}} VerifiedProbe
+ * @typedef {({verified: false, fingerprint?: string | null, probed_at?: null} | VerifiedProbe)
+ *   & Record<string, unknown>} Proposal
+ * @typedef {Partial<Record<WorkerKind, Proposal>>} Proposals
+ */
 
-export function publishCliCapabilities(root, proposals) {
-  const file = cliCapabilitiesPath(root);
-  const pending = join(dirname(file), cliCapabilitiesPendingName);
-  const outputs = join(root, "outputs");
-  mkdirSync(outputs, { recursive: true });
-  const lock = new DatabaseSync(
-    join(outputs, "cli-capabilities-writer.sqlite"),
-  );
-  try {
-    // The database holds only the writer lock. The local JSON owns the evidence.
-    lock.exec("PRAGMA busy_timeout = 10000; BEGIN IMMEDIATE;");
-    rmSync(pending, { force: true });
-    const previous = readCliCapabilities(root) ?? {
+// Discovery is repeated at publication because an automatic update may
+// switch to a new directory without changing the old executable.
+/** @param {WorkerKind} kind */
+function installedFingerprint(kind) {
+  const spec = discover({ cwd })[kind];
+  return spec.available ? cliFingerprint(spec) : null;
+}
+
+/**
+ * @param {string} project @param {Proposals} proposals
+ * @param {{checkEvidence: import("../src/bridge/file-publication.mjs").PublicationCheck,
+ *   currentFingerprint?: (kind: WorkerKind) => string | null}} options
+ */
+export function publishCliCapabilities(project, proposals, { checkEvidence, currentFingerprint = installedFingerprint }) {
+  mkdirSync(project, { recursive: true });
+  withAssetLock(project, ({ root, assets, missing, checkOutput }) => {
+    // A different probe may have taken over while the asset writer waited.
+    checkEvidence();
+    const file = cliCapabilitiesPath(root);
+    const original = readCliCapabilities(root, { forUpdate: true });
+    const previous = original ?? {
       schema_version: 1,
       agents: {},
     };
     const agents = { ...previous.agents };
+    /** @type {Map<WorkerKind, string>} */
+    const claims = new Map();
     let changed = false;
-    for (const [kind, proposal] of Object.entries(proposals)) {
+    for (const [kind, input] of Object.entries(proposals)) {
+      const proposal = { ...input };
+      const valid = proposal.verified === false || (hasVerificationClaim(proposal) &&
+        typeof proposal.probed_at === "string" && Number.isFinite(Date.parse(proposal.probed_at)));
+      if (!isWorkerKind(kind) || typeof proposal.toJSON === "function" || !valid)
+        throw new Error("INVALID_CLI_CAPABILITY_PROPOSAL: " + kind);
+      if (Object.hasOwn(agents, kind) && !proposal.verified) continue;
       const current = agents[kind];
+      if (current !== undefined && !isJsonObject(current))
+        throw new Error("INVALID_CLI_CAPABILITY_MANIFEST: " + kind);
       if (
-        current?.verified &&
+        proposal.verified && hasVerificationClaim(current) &&
+        typeof current.probed_at === "string" &&
         Date.parse(current.probed_at) > Date.parse(proposal.probed_at)
       )
         continue;
-      if (Object.hasOwn(agents, kind) && !proposal.verified) continue;
-      agents[kind] = { ...current, ...proposal };
+      const retained = { ...current };
+      // Diagnostic paths only vouch for the installation that produced them.
+      if (retained.fingerprint !== proposal.fingerprint) {
+        delete retained.adapter_probe;
+        delete retained.execution_probe;
+      }
+      if (proposal.verified) claims.set(kind, proposal.fingerprint);
+      agents[kind] = { ...retained, ...proposal };
       changed = true;
     }
     if (!changed) return;
-    mkdirSync(dirname(file), { recursive: true });
+    const data = JSON.stringify({ ...previous, agents }, null, 2) + "\n";
+    if (missing) mkdirSync(assets);
     publishFile(
       file,
-      JSON.stringify({ ...previous, agents }, null, 2) + "\n",
+      data,
       cliCapabilitiesPendingName,
+      {
+        checkOutput,
+        beforeReplace() {
+          for (const [kind, fingerprint] of claims)
+            if (currentFingerprint(kind) !== fingerprint) throw changedCliError(kind);
+          checkEvidence();
+          checkOutput();
+          // An editor outside our SQLite writer lock can change the manifest.
+          if (!isDeepStrictEqual(original, readCliCapabilities(root, { forUpdate: true })))
+            throw new Error("CLI_CAPABILITY_MANIFEST_CHANGED");
+        },
+      },
     );
-  } finally {
-    lock.close();
-  }
+  });
 }

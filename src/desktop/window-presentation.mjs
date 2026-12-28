@@ -1,5 +1,9 @@
+/** @typedef {import("./window.mjs").WindowMode} WindowMode */
+
 export function createWindowPresentation() {
+  /** @type {WindowMode} */
   let mode = "note";
+  /** @type {number | null} */
   let dockDisplayId = null;
   let preview = false;
   let hint = false;
@@ -23,6 +27,7 @@ export function createWindowPresentation() {
     get dockPreview() {
       return preview;
     },
+    /** @returns {Required<Pick<import("./renderer-api").WindowMetadata, "floating" | "docked" | "dockPreview" | "dockHint">>} */
     snapshot() {
       return {
         floating: isFloating(),
@@ -31,17 +36,18 @@ export function createWindowPresentation() {
         dockHint: hint,
       };
     },
-    setMode(next, displayId = null) {
-      dockDisplayId = next === "docked" ? displayId : null;
-      if (mode === next) return;
+    /**
+     * Commit the confirmed shape. A display-only rebind keeps the current preview.
+     * @param {WindowMode} next
+     * @param {number | null} [displayId]
+     * @param {boolean} [showPreview]
+     */
+    setMode(next, displayId = null, showPreview = preview) {
       mode = next;
-      preview = false;
+      dockDisplayId = isDocked() ? displayId : null;
+      preview = isDocked() && showPreview;
     },
-    setDockPreview(value) {
-      if (!isDocked() || preview === value) return false;
-      preview = value;
-      return true;
-    },
+    /** @param {boolean} value */
     setDockHint(value) {
       if (hint === value) return false;
       hint = value;

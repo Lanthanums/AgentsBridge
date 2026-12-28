@@ -9,6 +9,30 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reject tracked local data and generated files
+        shell: pwsh
+        run: |
+          $local = git ls-files --cached --ignored --exclude-from=.gitignore
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($local) { throw 'The source tree includes ignored files. Review the index before publishing.' }
+      # Keep the bridge file set compatible with clients still using legacy overlays.
+      - name: Check compatibility with earlier overlay upgraders
+        if: github.event_name == 'pull_request' || (!github.event.created && !github.event.deleted && !github.event.forced)
+        env:
+          OVERLAY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: git diff --exit-code --no-renames --name-status --diff-filter=D $env:OVERLAY_BASE HEAD -- ':(glob)src/bridge/**/*.mjs'
+      - name: Check source archive stability across Git line endings
+        shell: pwsh
+        run: |
+          $hashes = foreach ($mode in 'false', 'true') {
+            $file = Join-Path $env:RUNNER_TEMP "inputs-$mode.tar"
+            git -c "core.autocrlf=$mode" archive --format=tar "--output=$file" HEAD
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            (Get-FileHash -LiteralPath $file).Hash
+          }
+          if ($hashes[0] -ne $hashes[1]) { throw 'Checkout bytes differ. Check .gitattributes for unpinned build or package inputs.' }
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -18,18 +42,48 @@ jobs:
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - run: npm ci
-      - name: Prepare the pinned Electron runtime for desktop checks
-        run: node -e "require('electron')"
       - run: npm run check:architecture
+      - run: npm run check:types
       - run: npm run build
       - name: Run Windows tests
         run: |
           Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalAddress = '127.0.0.1' AND State = 2" | Out-Null
-          node --test --test-concurrency=1 tests/*.test.mjs
-      - run: npm run package
-      - name: Verify paging in the staged Electron application
+          npm test
+      - name: Prepare pinned Chromium and its headless shell
+        run: npm run prepare:chromium
+      - name: Verify the committed PNG and ICO against the source SVG
+        timeout-minutes: 2
+        run: npm run generate:icon -- --check
+      - name: Verify offline layout and desktop action contracts
+        timeout-minutes: 3
+        run: npm run verify:design
+      - name: Verify avatar states, animation controls and reduced motion
+        timeout-minutes: 2
+        run: npm run verify:avatars
+      - name: Prepare the pinned Electron runtime
+        run: npm run prepare:electron
+      - name: Seal the tested Windows helpers and package the pinned desktop runtime
+        shell: pwsh
+        run: |
+          $native = npm run --silent seal:native | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $native.sha256) { throw 'Missing native release fingerprint' }
+          npm run package:desktop -- --native-sha256 $native.sha256
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify paging in the packaged Electron application
         timeout-minutes: 5
-        run: npm run verify:paging -- --app ./release/AgentsBridge-v2/app
+        run: npm run verify:paging -- --installed ./release/AgentsBridge-v2/desktop/AgentsBridge.exe
+      - name: Verify settings, budget and notification recovery in packaged Electron
+        timeout-minutes: 2
+        run: node scripts/verify-resilience-ui.mjs --installed ./release/AgentsBridge-v2/desktop/AgentsBridge.exe
+      - name: Verify presentation in packaged Electron without native pointer input
+        timeout-minutes: 3
+        run: npm run verify:ui -- --presentation-only --installed ./release/AgentsBridge-v2/desktop/AgentsBridge.exe
+      - name: Verify dispatch, stop and recovery in packaged Electron with offline workers
+        timeout-minutes: 3
+        run: node scripts/verify-ui-live.mjs --installed ./release/AgentsBridge-v2/desktop/AgentsBridge.exe
+      - name: Verify avatar state and motion in packaged Electron
+        timeout-minutes: 2
+        run: node scripts/verify-avatar-app.mjs --installed ./release/AgentsBridge-v2/desktop/AgentsBridge.exe
       - name: Verify message reference replacement in Electron
         timeout-minutes: 2
         run: node scripts/verify-reference-preview.mjs

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { TaskWaiters } from "../src/bridge/task-waiters.mjs";
 import { TaskScheduler } from "../src/bridge/task-scheduler.mjs";
 
 for (const resource of ["capacity", "write scope"]) {
@@ -43,6 +45,7 @@ test("queue clock belongs to the pending entry and accepts an immutable task", (
   assert.equal(schedule.expire(waiting.id, 105, true), false);
   assert.equal(schedule.expire(waiting.id, 120, false), false);
   assert.equal(schedule.expire(waiting.id, 131, false), true);
+  assert.equal(schedule.isPending(waiting), false);
   assert.equal(schedule.expire(waiting.id, 145, false), false);
   assert.deepEqual([...schedule.pending()], []);
 });
@@ -128,3 +131,74 @@ test(
     assert.equal(schedule.start("independent"), true);
   },
 );
+
+test("a blocked dispatch resets eligible time even between two timeout checks", () => {
+  const scheduler = new TaskScheduler({ maxConcurrent: 2, queueLimit: 4, queueTimeoutMs: 10 });
+  const waiting = Object.freeze({ id: "next", write_scope: [resolve("fixture")] });
+  scheduler.enqueue(waiting);
+  assert.equal(scheduler.expire(waiting.id, 100, false), false);
+  assert.equal(scheduler.start(waiting.id, true), false);
+  assert.deepEqual([...scheduler.pending()], [waiting]);
+  assert.equal(scheduler.isPending(waiting), true);
+  assert.equal(scheduler.isPending({ ...waiting }), false);
+  assert.equal(scheduler.hasReservation(waiting.id), false);
+  assert.equal(scheduler.snapshot().locks.size, 0);
+  assert.equal(scheduler.expire(waiting.id, 200, false), false);
+  assert.equal(scheduler.expire(waiting.id, 210, false), false);
+  assert.equal(scheduler.start(waiting.id, false), true);
+  assert.equal(scheduler.snapshot().locks.get(waiting.write_scope[0]), waiting.id);
+});
+
+test("a pending entry binds its claim at admission while observing live task state", () => {
+  const scheduler = new TaskScheduler({ maxConcurrent: 2, queueLimit: 4, queueTimeoutMs: 10 });
+  const root = resolve("claimed");
+  const waiting = { id: "next", state: "queued", write_scope: Object.freeze([root]) };
+  scheduler.enqueue({ id: "owner", write_scope: [root] });
+  scheduler.enqueue(waiting);
+  waiting.write_scope = [];
+  assert.equal([...scheduler.pending()][1], waiting);
+  assert.equal(scheduler.start("owner"), true);
+  assert.equal(scheduler.start(waiting.id), false);
+  scheduler.finish("owner", false);
+  assert.equal(scheduler.start(waiting.id), true);
+  assert.equal(scheduler.snapshot().locks.get(root), waiting.id);
+});
+
+test("task waits use the current view at the time limit and release after dispatch settles", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const schedule = new TaskScheduler({ maxConcurrent: 1, queueLimit: 4, queueTimeoutMs: 10 });
+  let current = { id: "work", state: "queued", write_scope: [] };
+  const { id } = current;
+  const { signal } = new AbortController();
+  let reads = 0;
+  const waiters = new TaskWaiters(() => {
+    reads++;
+    return current;
+  }, (id) => schedule.isRunning(id));
+  schedule.enqueue(current);
+  assert.equal(schedule.start(id), true);
+  const bounded = waiters.wait(id, 20000, { signal });
+  const ordinary = waiters.wait(id, undefined, { signal });
+  current = { ...current, state: "running" };
+  t.mock.timers.tick(1000);
+  assert.equal(await ordinary, current);
+  assert.equal(getEventListeners(signal, "abort").length, 1);
+  t.mock.timers.tick(8999);
+  assert.equal(getEventListeners(signal, "abort").length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(await bounded, current);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+
+  current = { ...current, state: "completed" };
+  const settling = waiters.wait(id, 1000, { signal });
+  waiters.notify(id);
+  assert.equal(getEventListeners(signal, "abort").length, 1);
+  schedule.finish(id, true);
+  waiters.notify(id);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+  assert.equal(await settling, current);
+  const afterSettlement = reads;
+  t.mock.timers.tick(20000);
+  waiters.notify(id);
+  assert.equal(reads, afterSettlement);
+});

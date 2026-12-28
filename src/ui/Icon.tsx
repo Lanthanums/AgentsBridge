@@ -1,4 +1,3 @@
-import React from "react";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -61,5 +60,11 @@ export function Icon({ name }: { name: keyof typeof icons }) {
     <span className="icon" data-icon={name} aria-hidden="true">
       <Glyph size={18} strokeWidth={1.5} />
     </span>
+  );
+}
+
+export function BrandIcon() {
+  return (
+    <img draggable={false} className="brand-image" src="../../assets/app-icon.png" alt="AgentsBridge" />
   );
 }

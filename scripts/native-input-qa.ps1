@@ -5,11 +5,14 @@ param(
   [int]$Y,
   [ValidateSet('Move', 'Down', 'Up', 'Click')][string]$Button = 'Move',
   [int]$DeltaX = -180,
-  [int]$DeltaY = -150
+  [int]$DeltaY = -150,
+  [uint32]$WindowProcessId,
+  [switch]$ReportButtonState
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
+. (Join-Path $PSScriptRoot 'window-target.ps1')
 Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
@@ -18,8 +21,6 @@ using System.Runtime.InteropServices;
 public static class NativeInputQA {
   [StructLayout(LayoutKind.Sequential)]
   public struct POINT { public int X, Y; }
-  [StructLayout(LayoutKind.Sequential)]
-  private struct RECT { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential)]
   private struct MOUSEINPUT {
     public int X, Y;
@@ -30,10 +31,6 @@ public static class NativeInputQA {
   [StructLayout(LayoutKind.Sequential)]
   private struct INPUT { public uint Type; public MOUSEINPUT Mouse; }
 
-  [DllImport("user32.dll", SetLastError = true)]
-  private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
-  [DllImport("user32.dll", SetLastError = true)]
-  private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
   [DllImport("user32.dll")]
   private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wp, IntPtr lp);
   [DllImport("user32.dll", SetLastError = true)]
@@ -42,10 +39,6 @@ public static class NativeInputQA {
   private static extern bool SetPhysicalCursorPos(int x, int y);
   [DllImport("user32.dll", SetLastError = true)]
   private static extern bool GetPhysicalCursorPos(out POINT point);
-  [DllImport("user32.dll")]
-  private static extern IntPtr WindowFromPoint(POINT point);
-  [DllImport("user32.dll")]
-  private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
   [DllImport("user32.dll", SetLastError = true)]
   private static extern uint SendInput(uint count, INPUT[] input, int size);
 
@@ -54,11 +47,6 @@ public static class NativeInputQA {
       int code = Marshal.GetLastWin32Error();
       throw new Win32Exception(code, String.Format("{0} failed (Win32 error {1}).", operation, code));
     }
-  }
-
-  public static void UsePhysicalWindowCoordinates() {
-    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    Require(SetThreadDpiAwarenessContext(new IntPtr(-4)) != IntPtr.Zero, "SetThreadDpiAwarenessContext");
   }
 
   public static POINT ExpectPointer(int x, int y) {
@@ -77,15 +65,6 @@ public static class NativeInputQA {
     ExpectPointer(x, y);
   }
 
-  public static void ExpectWindow(IntPtr hwnd, POINT point) {
-    const uint GA_ROOT = 2;
-    IntPtr actual = GetAncestor(WindowFromPoint(point), GA_ROOT);
-    if (hwnd == IntPtr.Zero || actual != hwnd)
-      throw new InvalidOperationException(String.Format(
-        "Native input at ({0}, {1}) would hit window {2}, expected {3}.",
-        point.X, point.Y, actual, hwnd));
-  }
-
   private static INPUT MouseEvent(uint flags, uint data = 0) {
     return new INPUT { Mouse = new MOUSEINPUT { Flags = flags, Data = data } };
   }
@@ -94,8 +73,21 @@ public static class NativeInputQA {
     Require(SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))) == 1, "SendInput");
   }
 
-  public static void Press() { Mouse(MouseEvent(0x0002)); }
-  public static void Release() { Mouse(MouseEvent(0x0004)); }
+  // Report a delivered edge immediately. The caller still owns a down
+  // event if PowerShell fails after SendInput, including a partial click.
+  public static bool ReportButtonState;
+  private static void Report(string state) {
+    if (ReportButtonState) {
+      Console.Out.WriteLine(state);
+      Console.Out.Flush();
+    }
+  }
+  public static void Press() {
+    Mouse(MouseEvent(0x0002));
+    try { Report("pressed"); }
+    catch (Exception error) { RecoverPress(error); throw; }
+  }
+  public static void Release() { Mouse(MouseEvent(0x0004)); Report("released"); }
   public static void Wheel(int delta) { Mouse(MouseEvent(0x0800, unchecked((uint)delta))); }
 
   public static void Click() {
@@ -106,19 +98,22 @@ public static class NativeInputQA {
     var error = new Win32Exception(code, String.Format(
       "SendInput delivered {0} of 2 click events (Win32 error {1}).", sent, code));
     if (sent == 1) {
-      try { Release(); }
-      catch (Exception releaseError) { throw new AggregateException(error.Message, error, releaseError); }
+      try { Report("pressed"); }
+      finally { RecoverPress(error); }
     }
     throw error;
   }
 
-  public static void Resize(IntPtr hwnd, int deltaWidth, int deltaHeight) {
-    RECT rect;
-    Require(GetWindowRect(hwnd, out rect), "GetWindowRect");
+  private static void RecoverPress(Exception error) {
+    try { Release(); }
+    catch (Exception releaseError) { throw new AggregateException(error.Message, error, releaseError); }
+  }
+
+  public static void Resize(IntPtr hwnd, int x, int y, int width, int height) {
+    if (width <= 0 || height <= 0) throw new InvalidOperationException("Invalid resize target");
     SendMessage(hwnd, 0x0231, IntPtr.Zero, IntPtr.Zero);
     try {
-      Require(SetWindowPos(hwnd, IntPtr.Zero, rect.Left, rect.Top,
-        rect.Right - rect.Left + deltaWidth, rect.Bottom - rect.Top + deltaHeight, 0x0014), "SetWindowPos");
+      Require(SetWindowPos(hwnd, IntPtr.Zero, x, y, width, height, 0x0014), "SetWindowPos");
     } finally {
       SendMessage(hwnd, 0x0232, IntPtr.Zero, IntPtr.Zero);
     }
@@ -126,15 +121,29 @@ public static class NativeInputQA {
 }
 "@
 
-if ($Action -ne 'Release') { [NativeInputQA]::UsePhysicalWindowCoordinates() }
+function Assert-BridgePointerTarget {
+    $point = [NativeInputQA]::ExpectPointer($X, $Y)
+    [BridgeQaWindow]::RequireHit([IntPtr]$WindowHandle, $point.X, $point.Y)
+}
+
+[NativeInputQA]::ReportButtonState = $ReportButtonState.IsPresent
+if ($Action -ne 'Release') {
+    if ($Action -eq 'Pointer' -and $Button -in 'Move', 'Up' -and -not $WindowHandle -and -not $WindowProcessId) {
+        # Standalone callers can still move or release outside a window.
+        [BridgeQaWindow]::UsePhysicalCoordinates()
+    } else {
+        $rect = [BridgeQaWindow]::Bounds([IntPtr]$WindowHandle, $WindowProcessId)
+    }
+}
 switch ($Action) {
   'Resize' {
-    [NativeInputQA]::Resize([IntPtr]$WindowHandle, $DeltaX, $DeltaY)
+    [NativeInputQA]::Resize([IntPtr]$WindowHandle, $rect.Left, $rect.Top,
+        $rect.Right - $rect.Left + $DeltaX, $rect.Bottom - $rect.Top + $DeltaY)
   }
   'Pointer' {
     [NativeInputQA]::PlacePointer($X, $Y)
     if ($Button -in 'Down', 'Click') {
-      [NativeInputQA]::ExpectWindow([IntPtr]$WindowHandle, [NativeInputQA]::ExpectPointer($X, $Y))
+      Assert-BridgePointerTarget
       if ($Button -eq 'Click') { [NativeInputQA]::Click() }
       else { [NativeInputQA]::Press() }
     } elseif ($Button -eq 'Up') {
@@ -146,13 +155,13 @@ switch ($Action) {
     [NativeInputQA]::PlacePointer($X, $Y)
     [Threading.Thread]::Sleep(80)
     for ($i = 0; $i -lt 3; $i++) {
-      [NativeInputQA]::ExpectWindow([IntPtr]$WindowHandle, [NativeInputQA]::ExpectPointer($X, $Y))
+      Assert-BridgePointerTarget
       [NativeInputQA]::Wheel($DeltaY)
       [Threading.Thread]::Sleep(35)
     }
   }
   'Sweep' {
-    [NativeInputQA]::ExpectWindow([IntPtr]$WindowHandle, [NativeInputQA]::ExpectPointer($X, $Y))
+    Assert-BridgePointerTarget
     for ($i = 1; $i -le 120; $i++) {
       [NativeInputQA]::PlacePointer($X + [int]($DeltaX * $i / 120), $Y + [int]($DeltaY * $i / 120))
       [Threading.Thread]::Sleep(4)

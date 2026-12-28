@@ -242,6 +242,23 @@ footer,
 .titlebar .icon-button {
   padding-inline: 2px;
 }
+.follow-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 var(--gutter) 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.follow-notice[data-new="true"] span {
+  color: var(--accent);
+  font-weight: 500;
+}
+.follow-notice button.text-button {
+  margin-right: -8px;
+  white-space: nowrap;
+}
 .contextbar {
   padding: 16px var(--gutter) 8px;
   gap: 12px;
@@ -521,6 +538,12 @@ footer {
   justify-content: space-between;
 }
 .note > .error-notice,
+.handoff-versions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
 .details > .error-notice {
   padding: 8px var(--gutter);
 }
@@ -528,6 +551,7 @@ footer {
   padding: 0;
 }
 .workspace-body[data-scrolled] ~ footer .settings-toggle,
+.reviewbar[data-restricted] .stop-action,
 .workspace-body[data-scrolled] ~ .reviewbar .stop-action {
   opacity: 1;
 }

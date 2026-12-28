@@ -1,3 +1,19 @@
-import { launch } from '../../src/bridge/process.mjs';
-launch({command:process.execPath,args:[new URL('./fake-cli.mjs',import.meta.url).pathname.slice(process.platform==='win32'?1:0)]},[],{env:{FAKE_MODE:'tree',FAKE_PID_FILE:process.env.FAKE_PID_FILE}});
-setInterval(()=>{},10000);
+import { spawn } from "node:child_process";
+import { isDirectRun } from "../../src/bridge/entrypoint.mjs";
+import { launch } from "../../src/bridge/process.mjs";
+import { fakeCliSpec } from "./fake-cli.mjs";
+
+export function spawnFakeParent(cwd, pidFile) {
+  return spawn(process.execPath, [import.meta.filename, pidFile], {
+    cwd, windowsHide: true, stdio: "ignore",
+  });
+}
+
+if (isDirectRun(import.meta)) {
+  // Keep the owner alive until the crash test terminates it, independently of the worker.
+  const [pidFile] = process.argv.slice(2);
+  launch(fakeCliSpec(), [], {
+    env: { FAKE_MODE: "tree", FAKE_PID_FILE: pidFile },
+  });
+  setInterval(() => {}, 10000);
+}

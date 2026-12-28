@@ -1,34 +1,42 @@
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { bridgeScript, isDirectRun, jsonMcpPlan, projectRoot } from '../shared.mjs';
+import { join } from 'node:path';
+import { isJsonObject } from '../../src/bridge/json-object.mjs';
+import { isDirectRun } from '../../src/bridge/entrypoint.mjs';
+import { errorMessage } from '../../src/bridge/system-errors.mjs';
+import { configSnapshot, installerTarget, installJsonMcp } from '../shared.mjs';
+import { cursorLayout, projectRoot } from '../../src/bridge/discover.mjs';
 
-export const actor = 'cursor';
-export const requiredNode = process.execPath;
-
+// Cursor uses the same relative path under the user home and the project.
 export function userConfigPath(home = homedir()) {
   return join(home, '.cursor', 'mcp.json');
 }
 
-function isRecord(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
 function cursorCliVersion() {
   try {
-    const root = join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'cursor-agent', 'versions');
-    if (!existsSync(root)) return null;
-    const found = readdirSync(root)
-      .filter(name => existsSync(join(root, name, 'index.js')))
-      .sort((a, b) => statSync(join(root, b, 'index.js')).mtimeMs - statSync(join(root, a, 'index.js')).mtimeMs);
-    return found[0] ?? null;
+    // The installer reports the newest script on disk. Launch selection
+    // instead uses version directory dates and accepts explicit overrides.
+    const { versions, script } = cursorLayout;
+    if (!existsSync(versions)) return null;
+    const candidates = readdirSync(versions).filter(name => existsSync(join(versions, name, script)));
+    if (candidates.length < 2) return candidates[0] ?? null;
+    let newest = null;
+    let modified = -Infinity;
+    for (const name of candidates) {
+      const time = statSync(join(versions, name, script)).mtimeMs;
+      if (time > modified) {
+        newest = name;
+        modified = time;
+      }
+    }
+    return newest;
   } catch {
     return null;
   }
 }
 
 function projectMcpSummary() {
-  const path = join(projectRoot, '.cursor', 'mcp.json');
+  const path = userConfigPath(projectRoot);
   const summary = {
     path,
     exists: existsSync(path),
@@ -36,33 +44,36 @@ function projectMcpSummary() {
   };
   if (!summary.exists) return summary;
   try {
-    const value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    const servers = isRecord(value) && isRecord(value.mcpServers) ? Object.keys(value.mcpServers) : [];
-    summary.server_names = servers;
-    summary.has_mesh = servers.includes('mesh');
-    summary.grix_server_names = servers.filter(name => /grix/i.test(name));
+    /** @type {unknown} */
+    const value = JSON.parse(configSnapshot(path).text.replace(/^\uFEFF/, ''));
+    const servers = isJsonObject(value) && isJsonObject(value.mcpServers) ? Object.keys(value.mcpServers) : [];
+    return {
+      ...summary,
+      server_names: servers,
+      has_mesh: servers.includes('mesh'),
+      grix_server_names: servers.filter(name => /grix/i.test(name)),
+    };
   } catch {
-    summary.json = 'invalid';
+    return { ...summary, json: 'invalid' };
   }
-  return summary;
 }
 
+/** @param {string[]} argv */
 function parseArgs(argv) {
   let install = false;
-  let configPath = userConfigPath();
-  const args = argv.slice(2);
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
+  let configPath = null;
+  const args = argv.values();
+  for (const arg of args) {
     if (arg === '--install') install = true;
     else if (arg === '--help' || arg === '-h') return { help: true };
-    else if (arg === '--config') {
-      const next = args[++i];
-      if (!next) throw new Error('Missing path after --config.');
-      configPath = resolve(next);
-    } else if (arg.startsWith('--config=')) configPath = resolve(arg.slice('--config='.length));
-    else throw new Error(`Unknown argument: ${arg}; use --install or omit arguments for dry-run.`);
+    else if (arg === '--config' || arg.startsWith('--config=')) {
+      const path = installerTarget(arg, args, configPath);
+      if (!path)
+        throw new Error('Missing path after --config.');
+      configPath = path;
+    } else throw new Error('Unknown argument. Use --help for available options.');
   }
-  return { help: false, install, configPath };
+  return { install, configPath: configPath ?? userConfigPath() };
 }
 
 const HELP = `AgentsBridge MCP installer for Cursor
@@ -77,37 +88,23 @@ Default target: %USERPROFILE%\\.cursor\\mcp.json
 
 async function main() {
   try {
-    const args = parseArgs(process.argv);
-    if (args.help) {
+    const args = parseArgs(process.argv.slice(2));
+    if ('help' in args) {
       console.log(HELP);
       return;
     }
-    if (!existsSync(requiredNode)) throw new Error(`Required Node executable not found: ${requiredNode}`);
-    if (!existsSync(bridgeScript)) throw new Error(`AgentsBridge MCP entrypoint not found: ${bridgeScript}`);
-
-    const plan = jsonMcpPlan(args.configPath, actor, requiredNode);
-    const summary = {
-      mode: args.install ? 'install' : 'dry-run',
-      result: plan.changed ? (args.install ? 'installed' : 'would_install') : 'unchanged',
-      config_path: plan.path,
-      config_exists: plan.existed,
-      changed: plan.changed,
-      mesh: plan.summary.mesh,
-      removed_servers: plan.summary.removed_servers,
-      preserved_servers: plan.summary.preserved_servers,
-      backup: null,
-      would_backup: plan.changed && plan.existed,
+    // Inspect project precedence before writing even if --config names that file.
+    const project = projectMcpSummary();
+    const { report, exists } = await installJsonMcp(args.configPath, 'cursor', args.install);
+    console.log(JSON.stringify({
+      ...report,
+      config_exists: exists,
       cli_version: cursorCliVersion(),
       cursor_config_dir: process.env.CURSOR_CONFIG_DIR ? 'set' : 'unset',
-      project_mcp: projectMcpSummary(),
-    };
-    if (args.install && plan.changed) {
-      summary.backup = (await plan.publish()).backup;
-      summary.config_exists = true;
-    }
-    console.log(JSON.stringify(summary, null, 2));
+      project_mcp: project,
+    }, null, 2));
   } catch (error) {
-    console.error(`CURSOR_MCP_INSTALL_FAILED: ${error.message}`);
+    console.error(`CURSOR_MCP_INSTALL_FAILED: ${errorMessage(error) ?? 'unknown failure'}`);
     process.exitCode = 1;
   }
 }

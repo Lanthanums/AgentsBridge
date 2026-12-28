@@ -6,7 +6,7 @@ function Get-InstallItem([string]$Path) {
  }
 }
 
-function Resolve-InstallWritePath([string]$Root, [string]$Path, $CreatedDirectories, [switch]$Directory, [switch]$AllowMissingParent) {
+function Resolve-InstallWritePath([string]$Root, [string]$Path, [switch]$AllowMissingParent) {
  $rootPath = [IO.Path]::GetFullPath($Root)
  $fullPath = [IO.Path]::GetFullPath($Path)
  $prefix = $rootPath.TrimEnd('\') + '\'
@@ -30,15 +30,13 @@ function Resolve-InstallWritePath([string]$Root, [string]$Path, $CreatedDirector
   $entry = Get-InstallItem $parent
   if ($null -eq $entry) {
    if ($AllowMissingParent) {return @{ Path = $fullPath; Exists = $false }}
-   if ($null -eq $CreatedDirectories) {throw "Installation parent disappeared: $parent"}
-   New-Item -ItemType Directory -Path $parent | Out-Null
-   $CreatedDirectories.Add(@{ Root = $rootPath; Path = $parent })
+   throw "Installation parent disappeared: $parent"
   } elseif (-not $entry.PSIsContainer -or $entry.LinkType) {
    throw "Installation parent is not a regular directory: $parent"
   }
  }
  $entry = Get-InstallItem $fullPath
- if ($entry -and (($entry.PSIsContainer -ne [bool]$Directory) -or $entry.LinkType)) {
+ if ($entry -and ($entry.PSIsContainer -or $entry.LinkType)) {
   throw "Installation destination changed type: $fullPath"
  }
  @{ Path = $fullPath; Exists = ($null -ne $entry) }

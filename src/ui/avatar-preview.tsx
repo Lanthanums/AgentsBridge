@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AgentAvatar } from "./AgentAvatar";
-import { avatarAgents, avatarStates } from "./avatar-state.mjs";
-import { names } from "./model.mjs";
+import { avatarAgents, avatarStateNames, avatarStyle } from "./avatar-state.ts";
+import { agentName } from "./presentation";
 import "./tokens.css";
 import "./avatar.css";
 import "./avatar-preview.css";
@@ -10,7 +10,7 @@ import "./avatar-preview.css";
 const sizes = ["large", "medium", "micro"] as const;
 const labels = ["节点 · 48 px", "头像 · 32 px", "悬浮球 · 24 px"];
 const initial = new URLSearchParams(location.search);
-const previewStates = Object.keys(avatarStates).filter((s) => s !== "external");
+const previewStates = avatarStateNames.filter((s) => s !== "external");
 const selectedAgents = initial
   .getAll("agent")
   .filter((agent) => avatarAgents.includes(agent));
@@ -56,7 +56,7 @@ function Preview() {
             >
               {previewStates.map((key) => (
                 <option key={key} value={key}>
-                  {avatarStates[key].label}
+                  {avatarStyle(key).label}
                 </option>
               ))}
             </select>
@@ -88,10 +88,10 @@ function Preview() {
       </header>
       <div className="preview-matrix">
         {(all ? previewStates : [state]).map((key) => {
-          const effect = avatarStates[key].effect;
+          const { effect, label } = avatarStyle(key);
           return (
             <section key={key} data-preview-state={key}>
-              <h2>{avatarStates[key].label}</h2>
+              <h2>{label}</h2>
               <div className="preview-grid">
                 <span />
                 {labels.map((label) => (
@@ -99,7 +99,7 @@ function Preview() {
                 ))}
                 {agents.map((agent) => (
                   <React.Fragment key={agent}>
-                    <strong>{names[agent]}</strong>
+                    <strong>{agentName(agent)}</strong>
                     {sizes.map((size, phase) => (
                       <div className="preview-cell" key={size}>
                         <AgentAvatar

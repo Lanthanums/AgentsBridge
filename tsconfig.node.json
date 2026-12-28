@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": ["node"] },
+  "include": [
+    "integration/**/*.mjs",
+    "native/**/*.mjs",
+    "scripts/**/*.mjs",
+    "src/*.d.ts",
+    "src/bridge/**/*.mjs",
+    "src/desktop/**/*.d.ts",
+    "src/desktop/**/*.mjs",
+    "tests/node/*.types.ts"
+  ]
+}

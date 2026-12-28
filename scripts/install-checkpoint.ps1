@@ -1,18 +1,10 @@
 . (Join-Path $PSScriptRoot 'install-paths.ps1')
-
-function Get-InstallHash($InputObject) {
- $algorithm = [Security.Cryptography.SHA256]::Create()
- try {
-  [BitConverter]::ToString($algorithm.ComputeHash($InputObject)).Replace('-','')
- } finally {
-  $algorithm.Dispose()
- }
-}
+. (Join-Path $PSScriptRoot 'content-hash.ps1')
 
 function Get-InstallPathHash([string]$Path) {
  $stream = [IO.File]::OpenRead($Path)
  try {
-  Get-InstallHash $stream
+  Get-BridgeContentHash $stream
  } finally {
   $stream.Dispose()
  }
@@ -28,49 +20,13 @@ function Assert-InstallOriginal($Destination, $Digest) {
  }
 }
 
-function Save-InstallCheckpoint([string]$Marker, [string]$Backup, $Plan) {
- $seen = @{}
- $files = @(foreach ($entry in $Plan) {
-  $path = [IO.Path]::GetFullPath($entry.Path)
-  if ($seen.ContainsKey($path)) {throw "Duplicate installation destination: $path"}
-  $seen[$path] = $true
-  $original = $null
-  $sha256 = $null
-  if (Test-Path -LiteralPath $entry.Backup -PathType Leaf) {
-   $original = [IO.Path]::GetFullPath($entry.Backup)
-   $sha256 = Get-InstallPathHash $original
-  }
-  $destination = Resolve-InstallWritePath $entry.Root $path $null -AllowMissingParent
-  Assert-InstallOriginal $destination $sha256
-  @{ root = $entry.Root; path = $path; sha256 = $sha256; original = $original }
- })
- $record = @{ version = 1; backup = $Backup; files = $files }
- $body = $record | ConvertTo-Json -Depth 4 -Compress
- $envelope = @{ body = $body; sha256 = (Get-InstallHash ([Text.Encoding]::UTF8.GetBytes($body))) } | ConvertTo-Json -Compress
- $bytes = [Text.Encoding]::UTF8.GetBytes($envelope)
- $candidate = $Marker + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
- $stream = [IO.File]::Open($candidate,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
- try {
-  try {
-   $stream.Write($bytes,0,$bytes.Length)
-   $stream.Flush($true)
-  } finally {
-   $stream.Dispose()
-  }
-  [IO.File]::Move($candidate,$Marker)
- } finally {
-  [IO.File]::Delete($candidate)
- }
- $record
-}
-
 function Read-InstallCheckpoint([string]$Marker) {
  $entry = Get-InstallItem $Marker
  if (-not $entry) {return}
  if ($entry.PSIsContainer -or $entry.LinkType) {throw 'The pending installation record is not a regular file.'}
  $envelope = [IO.File]::ReadAllText($Marker) | ConvertFrom-Json
  if ($envelope.body -isnot [string] -or $envelope.sha256 -isnot [string] -or
-     $envelope.sha256 -ne (Get-InstallHash ([Text.Encoding]::UTF8.GetBytes($envelope.body)))) {
+     $envelope.sha256 -ne (Get-BridgeContentHash ([Text.Encoding]::UTF8.GetBytes($envelope.body)))) {
   throw 'The pending installation record digest does not match.'
  }
  $record = $envelope.body | ConvertFrom-Json
@@ -105,101 +61,28 @@ function Read-InstallCheckpoint([string]$Marker) {
 }
 
 function Get-InstallBackupPath([string]$Backup, $File) {
- $item = Resolve-InstallWritePath $Backup $File.original $null -AllowMissingParent
+ $item = Resolve-InstallWritePath $Backup $File.original -AllowMissingParent
  if (-not $item.Exists) {throw "Backup file is missing: $($File.original)."}
  $item.Path
 }
 
-function Assert-InstallBackupDigest([string]$Path, $File) {
- if ((Get-InstallPathHash $Path) -ne $File.sha256) {
-  throw "Backup digest mismatch: $($File.original)."
- }
-}
-
-function Copy-VerifiedInstallBackup([string]$Backup, $File, [string]$Scratch) {
- $source = Get-InstallBackupPath $Backup $File
- $candidate = Join-Path $Scratch ('restore-' + [Guid]::NewGuid().ToString('N'))
- try {
-  Copy-Item -LiteralPath $source -Destination $candidate
-  Assert-InstallBackupDigest $candidate $File
-  $destination = Resolve-InstallWritePath $File.root $File.path $null
-  Copy-Item -LiteralPath $candidate -Destination $destination.Path -Force
- } finally {
-  try {
-   if (Test-Path -LiteralPath $candidate) {Remove-Item -LiteralPath $candidate -Force}
-  } catch {
-   Write-Warning "Could not clean up $candidate during rollback." -WarningAction Continue
-  }
- }
-}
-
-function Start-InstallWrites([string]$Marker, [string]$Backup, $Plan) {
- $checkpoint = Save-InstallCheckpoint $Marker $Backup $Plan
- $remaining = @{}
- foreach ($file in $checkpoint.files) {$remaining[$file.path] = $file}
- @{
-  Marker = $Marker
-  Backup = $checkpoint.backup
-  Remaining = $remaining
-  Files = [Collections.Generic.List[object]]::new()
-  Directories = [Collections.Generic.List[object]]::new()
- }
-}
-
-function Register-InstallWrite($Writes, [string]$Path) {
- $path = [IO.Path]::GetFullPath($Path)
- $original = $Writes.Remaining[$path]
- if (-not $original) {throw "No pending installation write for $path."}
- $destination = Resolve-InstallWritePath $original.root $original.path $Writes.Directories
- Assert-InstallOriginal $destination $original.sha256
- $Writes.Remaining.Remove($path)
- $Writes.Files.Add($original)
- $destination.Path
-}
-
-function Complete-InstallWrites($Writes) {
- if ($Writes.Remaining.Count) {throw 'Installation finished with unregistered destinations.'}
- [IO.File]::Delete($Writes.Marker)
-}
-
-function Restore-InstallWrites($Writes, [string]$Scratch) {
- for ($index = $Writes.Files.Count - 1; $index -ge 0; $index--) {
-  $original = $Writes.Files[$index]
-  try {
-   if ($original.original) {
-    Copy-VerifiedInstallBackup $Writes.Backup $original $Scratch
-   } else {
-    $destination = Resolve-InstallWritePath $original.root $original.path $null
-    if ($destination.Exists) {Remove-Item -LiteralPath $destination.Path -Force}
-   }
-  } catch {
-   Write-Warning "Could not restore $($original.path): $($_.Exception.Message)" -WarningAction Continue
-  }
- }
- for ($index = $Writes.Directories.Count - 1; $index -ge 0; $index--) {
-  $directory = $Writes.Directories[$index]
-  try {
-   $destination = Resolve-InstallWritePath $directory.Root $directory.Path $null -Directory
-   if ($destination.Exists -and [IO.Directory]::GetFileSystemEntries($destination.Path).Length -eq 0) {
-    [IO.Directory]::Delete($destination.Path)
-   }
-  } catch {
-   Write-Warning "Could not clean up $($directory.Path): $($_.Exception.Message)" -WarningAction Continue
-  }
+function Assert-InstallDigest([string]$Path, [string]$Expected, [string]$Kind, [string]$Label = $Path) {
+ if ((Get-InstallPathHash $Path) -ne $Expected) {
+  throw "$Kind digest mismatch: $Label."
  }
 }
 
 function Get-InstallRecoveryChange($File, [string]$Backup) {
  $change = [ordered]@{ path = $File.path; original = $File.original; action = 'blocked'; reason = $null }
  try {
-  $destination = Resolve-InstallWritePath $File.root $File.path $null -AllowMissingParent
+  $destination = Resolve-InstallWritePath $File.root $File.path -AllowMissingParent
   if ($File.sha256 -eq (Get-InstallFileDigest $destination)) {return}
   if ($null -eq $File.sha256) {
    $change.action = 'expected-absent'
    return $change
   }
   $source = Get-InstallBackupPath $Backup $File
-  Assert-InstallBackupDigest $source $File
+  Assert-InstallDigest $source $File.sha256 'Backup' $File.original
   $change.action = 'backup-verified'
  } catch {
   $change.reason = $_.Exception.Message

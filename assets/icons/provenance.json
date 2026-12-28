@@ -1,0 +1,22 @@
+{
+  "codex": {
+    "source": "ChatGPT.exe",
+    "method": "official installed application icon resource · 256px",
+    "sha256": "AA9BDCAC45086EE1441155E0414B71B6F91846BDE188784A3B93F329B9019912"
+  },
+  "cursor": {
+    "source": "Cursor.exe",
+    "method": "official installed application icon resource · 256px",
+    "sha256": "FF0E57A7DF632B451B42072499FE832384F8DE4346E9B4C268B9ED3A2CC9AE5F"
+  },
+  "dsh": {
+    "source": "DeepSeek Harness.exe",
+    "method": "official installed application icon resource · 256px",
+    "sha256": "7CE84CB26CB6BDA5578870FF4636F8A40F23268FF2FE0884D1B41BDE18B8EBAE"
+  },
+  "kimi": {
+    "source": "Kimi Code.exe",
+    "method": "official installed application icon resource · 256px",
+    "sha256": "9143862A27DEF8639678D128D58EE23C30D056D090FE2513532A0274CB8E0467"
+  }
+}

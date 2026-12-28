@@ -1,42 +1,32 @@
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
 import { readUntilAborted } from "#bridge/abortable-read.mjs";
-import { decodeContentBlob, replayBlobDigest } from "#bridge/content-blobs.mjs";
-import { eventSchemaVersion } from "#bridge/event-envelope.mjs";
-import { artifactDelivered } from "#bridge/artifact-events.mjs";
-import { verifyArtifactFile } from "#bridge/artifact-files.mjs";
+import { errorMessage } from "#bridge/system-errors.mjs";
 import { isCommandEvent } from "#bridge/command-events.mjs";
-import { collaborationStateFromEvent, collaborationStopped, stopAppliedButNotPersisted } from "#bridge/completion.mjs";
-import { historyPageSizes } from "#bridge/history-paging.mjs";
-import { createDesktopRequestHandler, replayMissingReference } from "./request-contract.mjs";
+import {
+  collaborationStarted, collaborationStateFromEvent, isCreateReceipt, stopAppliedButNotPersisted,
+} from "#bridge/completion.mjs";
+import { historyPageSizes, isEventSequence } from "#bridge/history-paging.mjs";
+import { createDesktopRequestHandler, desktopErrorMessage } from "./request-contract.mjs";
 import { desktopEventUpdates } from "./event-updates.mjs";
+import { createDesktopReplay } from "./replay.mjs";
+import { createHistoryDirectory } from "./history-directory.mjs";
+import { createLiveSubscription } from "./live-subscription.mjs";
+import { beginHistoryRead, createDesktopReads } from "./desktop-reads.mjs";
 
-const DESKTOP_READ_TIMEOUT_MS = 5000;
-
-function desktopRead(target, timeoutMessage = "HISTORY_READ_TIMEOUT: Desktop history read") {
-  const controller = new AbortController();
-  const { signal } = controller;
-  const { promise, resolve } = Promise.withResolvers();
-  return {
-    ...target,
-    promise,
-    resolve,
-    run(read) {
-      return readUntilAborted(signal, read, {
-        ms: DESKTOP_READ_TIMEOUT_MS,
-        error: new Error(
-          `${timeoutMessage} exceeded ${DESKTOP_READ_TIMEOUT_MS} ms.`,
-        ),
-      });
-    },
-    cancel() {
-      resolve();
-      controller.abort();
-    },
-  };
-}
-
+/**
+ * @typedef {import("./renderer-api").DesktopParams} Params
+ * @typedef {import("./renderer-api").SessionResults} SessionResults
+ * @typedef {import("./renderer-api").DesktopSnapshot} Snapshot
+ * @typedef {import("./renderer-api").DesktopUpdate} Update
+ * @typedef {import("#bridge/event-envelope.mjs").JournalEvent} JournalEvent
+ * @typedef {import("./history-directory.mjs").Target} PageTarget
+ * @typedef {PageTarget["before"]} Position
+ * @typedef {Extract<Params["historyPage"], {direction: "older"}>["anchor"]} Anchor
+ * @param {{
+ *   launchedCollaboration?: string | null, replayPath?: import("./replay.mjs").ReplaySource | null, qa?: boolean,
+ *   transport: import("./desktop-transport.mjs").DesktopTransport,
+ *   publish(update: Update): void
+ * }} options
+ */
 export function createDesktopSession({
   launchedCollaboration,
   replayPath,
@@ -47,80 +37,74 @@ export function createDesktopSession({
   const replay = Boolean(replayPath);
   const lifetime = new AbortController();
   let selected = launchedCollaboration;
-  let followNewCollaborations = !launchedCollaboration;
-  let page = {};
-  let pendingPage = null;
-  let pageRefresh;
-  let pendingIndex = null;
-  let pendingCommandRead = null;
-  const referenceReads = new Set();
-  const modelReads = new Map();
-  let directory = { offset: 0 };
-  let directoryReadOrder = 0;
-  let detailStamp;
-  let historyStack = [];
-  let indexTimer;
-  let connected = false;
-  let cursor = null;
-  let batch = [];
-  let batchTimer;
-  let replayAll = [];
-  let replayEvents = [];
+  // Only an explicit, committed choice pins this window. The newest skipped
+  // start is a navigation target, independent of directory pagination.
+  let pinned = false;
+  /** @type {string | undefined} */
+  let waiting;
+  /** @returns {Snapshot["pin"]} */
+  function pinState() { return pinned ? (waiting ? "new" : "selected") : undefined; }
 
+  /** @param {Params["selected"]["mode"]} mode */
+  function commitSelection(mode) {
+    pinned = mode === "manual";
+    if (!pinned || waiting === selected) waiting = undefined;
+  }
+  /** @type {import("./history-directory.mjs").Detail} */
+  let page = {};
+  /** @type {ReturnType<typeof beginHistoryRead<PageTarget>> | null} */
+  let pendingPage = null;
+  /** @type {Promise<Snapshot> | undefined} */
+  let pageRefresh;
+  /** @type {ReturnType<typeof beginHistoryRead<{offset: number}>> | null} */
+  let pendingIndex = null;
+  const directory = createHistoryDirectory();
+  /** @type {Position[]} */
+  let historyStack = [];
+  /** @type {NodeJS.Timeout | undefined} */
+  let indexTimer;
+  /** @type {JournalEvent[]} */
+  let batch = [];
+  /** @type {NodeJS.Timeout | undefined} */
+  let batchTimer;
+  const playback = createDesktopReplay({ path: replayPath, qa, signal: lifetime.signal });
+  const subscription = replay ? null : createLiveSubscription({
+    signal: lifetime.signal,
+    transport,
+    refresh: () => refreshPage({ requireFresh: true }),
+    pendingPage: () => pendingPage?.promise,
+    receive: receiveLive,
+    publish,
+  });
+  const reads = createDesktopReads({
+    signal: lifetime.signal,
+    transport,
+    selected: () => selected,
+    replayEvents: replay ? playback.events : undefined,
+  });
+
+  /** @returns {Snapshot} */
   function snapshot() {
     return {
-      type: "bootstrap",
+      type: desktopEventUpdates.bootstrap,
       ...page,
       ...(directory.index && { collaborations: directory.index }),
       ...((directory.index || page.history) && { index_offset: directory.offset }),
-      events: replay ? replayEvents : page.history?.events || [],
-      connected,
+      events: replay ? playback.events() : page.history?.events || [],
+      connected: subscription?.connected ?? false,
       replay,
+      ...(playback.simulating && { simulating: true }),
+      ...(pinned && { pin: pinState() }),
       selected,
     };
   }
 
-  function directoryStamp(index, order, cursor = index?.cursor) {
-    return { cursor, order, read: index?.directory_read };
-  }
-
-  function readPrecedes(next, current) {
-    if (next.read?.instance && current.read?.instance) {
-      if (next.read.instance !== current.read.instance) return next.order < current.order;
-      if (Number.isSafeInteger(next.read.sequence) && Number.isSafeInteger(current.read.sequence))
-        return next.read.sequence < current.read.sequence;
-    }
-    if (Number.isSafeInteger(next.cursor) && Number.isSafeInteger(current.cursor) && next.cursor !== current.cursor)
-      return next.cursor < current.cursor;
-    return next.order < current.order;
-  }
-
-  function commitDirectory(index, offset, stamp) {
-    if (!index) return false;
-    if (directory.index && offset === directory.offset && readPrecedes(stamp, directory.stamp)) return false;
-    directory = { index, offset, stamp };
-    return true;
-  }
-
-  function directorySupersedesDetail(detail, stamp) {
-    const collaboration = detail.collaboration;
-    if (!collaboration || !directory.index || !stamp || !readPrecedes(stamp, directory.stamp))
-      return false;
-    const row = directory.index.items?.find((item) => item.id === collaboration.id);
-    return Boolean(row && (
-      (row.state !== undefined && row.state !== collaboration.state) ||
-      (row.epoch !== undefined && row.epoch !== collaboration.epoch) ||
-      (row.processes && (
-        row.processes.verified !== collaboration.processes?.verified ||
-        row.processes.persistence_error !== collaboration.processes?.persistence_error
-      ))
-    ));
-  }
-
+  /** @param {JournalEvent} event */
   function belongsToLivePage(event) {
     return event.collab_id === selected && (isCommandEvent(event) || event.seq > (page.cursor ?? 0));
   }
 
+  /** @param {Anchor} anchor */
   function olderMessageCursor(anchor) {
     const history = page.history;
     if (anchor == null) return history?.has_older ? history.oldest : undefined;
@@ -128,88 +112,78 @@ export function createDesktopSession({
     if (!history || history.before || navigating) return;
     const { collab_id, before } = anchor;
     const snapshotFloor = history.oldest ?? page.cursor ?? 0;
-    const knownCursor = Math.max(page.cursor ?? 0, cursor ?? 0);
-    if (collab_id === selected && Number.isSafeInteger(before) &&
-        before > snapshotFloor && before <= knownCursor) return before;
+    const knownCursor = Math.max(page.cursor ?? 0, subscription?.cursor ?? 0);
+    return collab_id === selected && isEventSequence(before, snapshotFloor) &&
+      before <= knownCursor ? before : undefined;
   }
 
-  function publishEvents(type, events) {
-    if (events.length) publish({ type, events, selected, collab_id: selected });
+  /** @param {JournalEvent[]} events */
+  function publishEvents(events) {
+    if (events.length) publish({ type: desktopEventUpdates.events, events, selected, collab_id: selected });
+  }
+
+  function flushBatch() {
+    clearTimeout(batchTimer);
+    batchTimer = undefined;
+    if (pendingPage || lifetime.signal.aborted || !batch.length) return;
+    const events = batch;
+    batch = [];
+    if (replay) return publishEvents(events);
+    if ((page.collaboration?.id ?? null) !== (selected ?? null)) return;
+    /** @type {JournalEvent[]} */
+    const pageEvents = [];
+    /** @type {JournalEvent[]} */
+    const commands = [];
+    for (const event of events) (isCommandEvent(event) ? commands : pageEvents).push(event);
+    publishEvents(pageEvents);
+    if (commands.length && selected && !lifetime.signal.aborted)
+      publish({ type: desktopEventUpdates.commands, events: commands, selected, collab_id: selected });
   }
 
   function scheduleBatch() {
-    if (!batch.length || batchTimer || pendingPage || lifetime.signal.aborted)
-      return;
-    batchTimer = setTimeout(() => {
-      batchTimer = null;
-      if (pendingPage || lifetime.signal.aborted) return;
-      const events = batch;
-      batch = [];
-      if (
-        !events.length ||
-        (!replay && (page.collaboration?.id ?? null) !== (selected ?? null))
-      )
-        return;
-      if (replay) {
-        publishEvents(desktopEventUpdates.events, events);
-      } else {
-        const pageEvents = [];
-        const commands = [];
-        for (const event of events) (isCommandEvent(event) ? commands : pageEvents).push(event);
-        publishEvents(desktopEventUpdates.events, pageEvents);
-        publishEvents(desktopEventUpdates.commands, commands);
-      }
-    }, 70);
+    if (batch.length && !batchTimer && !pendingPage && !lifetime.signal.aborted)
+      batchTimer = setTimeout(flushBatch, 70);
   }
 
-  async function loadPage(id = selected, before, nextHistoryStack = historyStack) {
+  /** @param {PageTarget["id"]} [id] @param {Position} [before] @param {Position[]} [nextHistoryStack] @param {Params["selected"]["mode"]} [mode] */
+  async function loadPage(id = selected, before, nextHistoryStack = historyStack, mode) {
     if (lifetime.signal.aborted) return;
-    const request = desktopRead({ id, before });
+    const request = beginHistoryRead({ id, before });
     const previous = pendingPage;
     pendingPage = request;
     previous?.cancel();
     const requestedOffset = directory.offset;
-    let order = ++directoryReadOrder;
-    const stampFor = (result) => directoryStamp(
-      result.collaborations, order, result.collaborations?.cursor ?? result.cursor,
-    );
     try {
       return await request.run(async (signal) => {
-        const read = () => transport.call("history", {
-          collab_id: id || undefined,
-          before,
-          index_offset: requestedOffset,
-          visible_only: true,
-        }, { signal });
-        let result = await read();
-        signal.throwIfAborted();
-        if (directorySupersedesDetail(result, stampFor(result))) {
-          order = ++directoryReadOrder;
-          result = await read();
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const read = directory.begin(requestedOffset);
+          const result = await transport.call("history", {
+            collab_id: id || undefined,
+            before,
+            index_offset: requestedOffset,
+            visible_only: true,
+          }, { signal });
           signal.throwIfAborted();
+          if (pendingPage !== request || lifetime.signal.aborted) return;
+          const detail = read.commitHistory(result, request);
+          if (!detail) continue;
+          selected = detail.collaboration?.id || null;
+          historyStack = nextHistoryStack;
+          if (mode) commitSelection(mode);
+          page = {
+            ...detail,
+            history: { ...detail.history, can_newer: historyStack.length > 0 },
+          };
+          batch = batch.filter(belongsToLivePage);
+          const update = snapshot();
+          publish(update);
+          return update;
         }
-        if (pendingPage !== request || lifetime.signal.aborted) return;
-        const stamp = stampFor(result);
-        if (directorySupersedesDetail(result, stamp))
-          throw new Error("HISTORY_SNAPSHOT_SUPERSEDED: Collaboration state changed during the read");
-        selected = result.collaboration?.id || null;
-        historyStack = nextHistoryStack;
-        if (selected === launchedCollaboration) followNewCollaborations = true;
-        const { collaborations, ...detail } = result;
-        detailStamp = stamp;
-        if (requestedOffset === directory.offset)
-          commitDirectory(collaborations, requestedOffset, detailStamp);
-        page = {
-          ...detail,
-          history: { ...detail.history, can_newer: historyStack.length > 0 },
-        };
-        batch = batch.filter(belongsToLivePage);
-        const update = snapshot();
-        publish(update);
-        return update;
+        throw new Error("HISTORY_SNAPSHOT_SUPERSEDED: Collaboration state changed during the read");
       });
     } catch (error) {
       if (pendingPage === request && !lifetime.signal.aborted) throw error;
+      return;
     } finally {
       if (pendingPage === request) {
         pendingPage = null;
@@ -219,6 +193,7 @@ export function createDesktopSession({
     }
   }
 
+  /** @param {boolean} requireFresh */
   async function readCurrentPage(requireFresh) {
     while (pendingPage && !lifetime.signal.aborted) await pendingPage.promise;
     const previousHistory = page.history;
@@ -240,9 +215,10 @@ export function createDesktopSession({
     return refresh;
   }
 
+  /** @param {unknown} error */
   function reportHistoryError(error) {
     if (!lifetime.signal.aborted)
-      publish({ type: "history-error", error: error?.message ?? String(error) });
+      publish({ type: desktopEventUpdates.historyError, error: desktopErrorMessage(error) });
   }
 
   async function refreshDirectorySelection() {
@@ -251,86 +227,36 @@ export function createDesktopSession({
       if (!read) break;
       await Promise.allSettled([read]);
     }
-    if (!lifetime.signal.aborted && directorySupersedesDetail(page, detailStamp))
+    if (!lifetime.signal.aborted && directory.needsRefresh(page.collaboration))
       await refreshPage({ requireFresh: true });
   }
 
   async function refreshIndex(offset = directory.offset) {
     if (lifetime.signal.aborted) return;
-    const request = desktopRead({ offset });
+    const request = beginHistoryRead({ offset });
     const previous = pendingIndex;
     pendingIndex = request;
     previous?.cancel();
-    const directoryOrder = ++directoryReadOrder;
+    const read = directory.begin(offset);
     try {
-      const index = await request.run((signal) => transport.call("collaborations", {
+      const reply = await request.run((signal) => transport.call("collaborations", {
         offset,
         limit: historyPageSizes.collaborations,
       }, { signal }));
-      if (pendingIndex === request && !lifetime.signal.aborted &&
-          commitDirectory(index, offset, directoryStamp(index, directoryOrder))) {
-        publish({ type: "history-index", index, index_offset: offset });
-        if (directorySupersedesDetail(page, detailStamp))
+      if (pendingIndex !== request || lifetime.signal.aborted) return;
+      const { index, committed } = read.commitIndex(reply);
+      if (committed) {
+        publish({ type: desktopEventUpdates.historyIndex, index, index_offset: offset });
+        if (directory.needsRefresh(page.collaboration))
           void refreshDirectorySelection().catch(reportHistoryError);
       }
       return index;
     } catch (error) {
       if (pendingIndex === request && !lifetime.signal.aborted) throw error;
+      return;
     } finally {
       if (pendingIndex === request) pendingIndex = null;
       request.resolve();
-    }
-  }
-
-  async function loadCommandPage({ read_id: readId, ...query }) {
-    lifetime.signal.throwIfAborted();
-    const request = desktopRead({ readId });
-    const previous = pendingCommandRead;
-    pendingCommandRead = request;
-    previous?.cancel();
-    try {
-      return await request.run((signal) => transport.call("taskEvents", query, { signal }));
-    } finally {
-      if (pendingCommandRead === request) pendingCommandRead = null;
-    }
-  }
-
-  async function loadModelOptions({ read_id: readId, ...query }) {
-    const { signal: sessionSignal } = lifetime;
-    sessionSignal.throwIfAborted();
-    if (modelReads.has(readId)) throw new Error("MODEL_OPTIONS_READ_IN_PROGRESS");
-    const controller = typeof readId === "string" ? new AbortController() : null;
-    const signal = controller ? AbortSignal.any([sessionSignal, controller.signal]) : sessionSignal;
-    if (controller) modelReads.set(readId, controller);
-    try {
-      return await readUntilAborted(signal, (ioSignal) =>
-        transport.call("modelOptions", query, { signal: ioSignal }),
-      );
-    } finally {
-      if (controller) modelReads.delete(readId);
-    }
-  }
-
-  async function loadReference({ missing_as_null, ...params }) {
-    lifetime.signal.throwIfAborted();
-    const request = desktopRead({}, "REFERENCE_READ_TIMEOUT: Content reference read");
-    referenceReads.add(request);
-    try {
-      return await request.run(async (signal) => {
-        if (!replay) return transport.call("readRef", params, { signal });
-        const digest = replayBlobDigest(params.path);
-        let body;
-        try {
-          body = await readFile(params.path, { encoding: digest ? undefined : "utf8", signal });
-        } catch {
-          signal.throwIfAborted();
-          return missing_as_null === true ? null : replayMissingReference;
-        }
-        signal.throwIfAborted();
-        return digest ? decodeContentBlob(body, digest) : body;
-      });
-    } finally {
-      referenceReads.delete(request);
     }
   }
 
@@ -338,85 +264,41 @@ export function createDesktopSession({
     if (indexTimer) return;
     indexTimer = setTimeout(async () => {
       while (pendingIndex && !lifetime.signal.aborted) await pendingIndex.promise;
-      indexTimer = null;
+      indexTimer = undefined;
       if (!lifetime.signal.aborted) await refreshIndex().catch(() => {});
     }, 150);
   }
 
-  function accept(event) {
-    if (lifetime.signal.aborted || event.seq <= cursor) return;
-    // The subscription awaits the consumer, so an incomplete snapshot does not grow a queue here.
-    if (pendingPage) return pendingPage.promise.then(() => accept(event));
-    cursor = event.seq;
-    if (!replay) {
-      if (event.type === "collaboration.started" && followNewCollaborations) {
-        void loadPage(event.collab_id, undefined, []).catch(reportHistoryError);
-      }
-      if (collaborationStateFromEvent(event) !== undefined) scheduleIndexRefresh();
-      if (!belongsToLivePage(event)) return;
-    } else replayEvents.push(event);
+  /** @param {JournalEvent} event */
+  function receiveLive(event) {
+    if (event.type === collaborationStarted && event.collab_id && event.collab_id !== selected) {
+      if (pinned) {
+        waiting = event.collab_id;
+        publish({ type: desktopEventUpdates.pin, pin: pinState() });
+      } else void loadPage(event.collab_id, undefined, []).catch(reportHistoryError);
+    }
+    if (collaborationStateFromEvent(event) !== undefined) scheduleIndexRefresh();
+    if (!belongsToLivePage(event)) return;
     batch.push(event);
     scheduleBatch();
   }
 
-  async function connect() {
-    const { signal } = lifetime;
-    while (!signal.aborted) {
-      let connectionError;
-      try {
-        await transport.ensureBridge();
-        if (signal.aborted) return;
-        // A renderer refresh may have started against the previous bridge.
-        await refreshPage({ requireFresh: true });
-        if (signal.aborted) return;
-        cursor ??= page.cursor ?? 0;
-        await transport.subscribe(cursor, accept, {
-          signal,
-          onOpen() {
-            if (signal.aborted || connected) return;
-            connected = true;
-            publish({ type: "connection", connected });
-          },
-        });
-      } catch (error) {
-        connectionError = error?.message ?? String(error);
-      }
-      if (signal.aborted) return;
-      connected = false;
-      publish({
-        type: "connection",
-        connected,
-        ...(connectionError === undefined ? {} : { error: connectionError }),
-      });
-      await delay(2000, undefined, { signal }).catch(() => {});
-    }
-  }
-
-  function start() {
-    if (!replay) {
-      void connect();
-      return;
-    }
-    const records = readFileSync(replayPath, "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map(JSON.parse);
-    if (qa) replayAll = records;
-    replayEvents = qa ? records.slice(0, 8) : records;
-    cursor = replayEvents.at(-1)?.seq || 0;
-  }
-
-  const request = createDesktopRequestHandler({
+  /** @type {import("./request-contract.mjs").RequestOptions<Params, SessionResults>} */
+  const routes = {
     replay,
     qa,
-    async forward(method, params) {
+    async forward(...args) {
+      const [method] = args;
       lifetime.signal.throwIfAborted();
       try {
-        return await transport.call(method, params);
+        const reply = await transport.call(...args);
+        if (method === "create" && !isCreateReceipt(reply))
+          throw new Error("INVALID_CREATE_REPLY: 未能确认合作信息，首条任务未发送。请先查看合作历史。");
+        return reply;
       } catch (error) {
         if (
           method === "stop" &&
-          error?.message?.startsWith(`${stopAppliedButNotPersisted}:`) &&
+          errorMessage(error)?.startsWith(`${stopAppliedButNotPersisted}:`) &&
           !lifetime.signal.aborted
         ) {
           await Promise.allSettled([
@@ -429,20 +311,26 @@ export function createDesktopSession({
     },
     handlers: {
       async selected(params) {
+        if (lifetime.signal.aborted) return { ok: true };
         if (replay) selected = params.id;
-        else if (
-          selected !== params.id ||
-          page.collaboration?.id !== params.id ||
-          (pendingPage && pendingPage.id !== params.id)
-        )
-          await loadPage(params.id, undefined, []);
+        else {
+          const mode = params.mode ?? "manual";
+          const id = mode === "resume" ? waiting ?? selected : params.id;
+          if (id && (id !== selected || page.collaboration?.id !== id || (pendingPage && pendingPage.id !== id))) {
+            await loadPage(id, undefined, [], mode);
+          } else {
+            const before = pinState();
+            commitSelection(mode);
+            if (pinState() !== before) publish({ type: desktopEventUpdates.pin, pin: pinState() });
+          }
+        }
         return { ok: true };
       },
       async historyPage(params) {
         if (params.direction === "older") {
           const before = olderMessageCursor(params.anchor);
           if (before !== undefined)
-            await loadPage(selected, before, [...historyStack, page.history.before]);
+            await loadPage(selected, before, [...historyStack, page.history?.before]);
         } else if (params.direction === "newer" && historyStack.length) {
           await loadPage(selected, historyStack.at(-1), historyStack.slice(0, -1));
         } else if (params.direction === "latest") {
@@ -459,42 +347,27 @@ export function createDesktopSession({
         );
         return refreshIndex(offset);
       },
-      readRef: loadReference,
-      taskEvents: loadCommandPage,
-      cancelTaskEvents(params) {
-        if (typeof params.read_id === "string" && pendingCommandRead?.readId === params.read_id)
-          pendingCommandRead.cancel();
-        return { ok: true };
-      },
-      modelOptions: loadModelOptions,
-      cancelModelOptions(params) {
-        modelReads.get(params.read_id)?.abort();
-        return { ok: true };
-      },
+      ...reads.handlers,
       replayNext(params) {
-        const next = replayAll
-          .filter((event) => event.seq > cursor)
-          .slice(0, params.count || 1);
-        next.forEach(accept);
-        return { count: next.length };
+        const result = playback.advance(params, (event) => batch.push(event));
+        scheduleBatch();
+        return result;
+      },
+      replayOriginal() {
+        // Reset both the renderer's projection and its sequence boundary.
+        if (playback.restore()) publish(snapshot());
+        return { ok: true };
       },
       stop(params) {
-        const event = {
-          schema_version: eventSchemaVersion,
-          seq: ++cursor,
-          id: `replay-stop-${cursor}`,
-          time: new Date().toISOString(),
-          type: collaborationStopped,
-          collab_id: params.collab_id,
-          epoch: params.epoch + 1,
-          data: { reason: "replay_user" },
-        };
-        replayEvents.push(event);
-        publish({ type: desktopEventUpdates.events, events: [event] });
+        // The renderer rejects events older than its last received sequence.
+        flushBatch();
+        const event = playback.stop(params);
+        if (event) publish({ type: desktopEventUpdates.events, simulating: true, events: [event] });
         return { state: "stopped" };
       },
     },
-  });
+  };
+  const request = createDesktopRequestHandler(routes);
 
   function close() {
     lifetime.abort();
@@ -502,20 +375,17 @@ export function createDesktopSession({
     pendingPage = null;
     pendingIndex?.cancel();
     pendingIndex = null;
-    pendingCommandRead?.cancel();
-    pendingCommandRead = null;
-    for (const request of referenceReads) request.cancel();
-    referenceReads.clear();
     clearTimeout(indexTimer);
     clearTimeout(batchTimer);
     batch = [];
   }
 
   function reportWindowClose() {
-    if (replay || !selected || lifetime.signal.aborted) return null;
+    const collab_id = selected;
+    if (replay || !collab_id || lifetime.signal.aborted) return null;
     close();
     return readUntilAborted(AbortSignal.timeout(1500), (signal) =>
-      transport.call("uiClosed", { collab_id: selected }, { signal }),
+      transport.call("uiClosed", { collab_id }, { signal }),
     );
   }
 
@@ -526,7 +396,7 @@ export function createDesktopSession({
   }
 
   return {
-    start,
+    start: subscription?.start ?? playback.start,
     request,
     close,
     reportWindowClose,
@@ -535,23 +405,6 @@ export function createDesktopSession({
     },
     signal: lifetime.signal,
     requestSnapshot,
-    async resolveArtifactPath(eventId) {
-      const { signal } = lifetime;
-      signal.throwIfAborted();
-      const event = replay
-        ? replayEvents.find(
-            (event) =>
-              event.id === eventId && event.type === artifactDelivered,
-          )
-        : await transport.call("artifact", {
-            event_id: eventId,
-            collab_id: selected,
-          }, { signal });
-      signal.throwIfAborted();
-      if (!event) throw new Error("Unknown artifact");
-      if (!await verifyArtifactFile(event.data, { signal }))
-        throw new Error("文件内容已变化，哈希不匹配");
-      return event.data.path;
-    },
+    withVerifiedArtifact: reads.withVerifiedArtifact,
   };
 }

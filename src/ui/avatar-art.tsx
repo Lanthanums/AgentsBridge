@@ -1,4 +1,5 @@
 import React from "react";
+import { presentationTable } from "./presentation";
 
 export function Wrench() {
   return (
@@ -9,7 +10,7 @@ export function Wrench() {
   );
 }
 
-export function KimiArt({ state }: { state: string }) {
+function KimiArt({ state }: { state: string }) {
   const resting = state === "stall";
   const error = state === "error";
   return (
@@ -451,11 +452,11 @@ function GoogleArt({ antigravity }: { antigravity?: boolean }) {
   );
 }
 
-export const avatarArt = {
+export const avatarArt: Partial<Record<string, React.ComponentType<{ state: string }>>> = presentationTable({
   kimi: KimiArt,
   dsh: DshArt,
   codex: CodexArt,
   cursor: CursorArt,
   antigravity: () => <GoogleArt antigravity />,
-  gemini: GoogleArt,
-};
+  gemini: () => <GoogleArt />,
+});

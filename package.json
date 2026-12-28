@@ -1,6 +1,6 @@
 {
   "name": "agentsbridge",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "private": true,
   "type": "module",
   "main": "dist/desktop/main.mjs",
@@ -9,10 +9,13 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "prepare:electron": "install-electron",
+    "prepare:chromium": "playwright install chromium",
+    "check:types": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
     "check:architecture": "node scripts/check-architecture.mjs",
     "preview:avatars": "node scripts/build-avatar-preview.mjs",
     "generate:icon": "node scripts/generate-app-icon.mjs",
-    "test": "node --test tests/*.test.mjs",
+    "test": "node --test --test-concurrency=1 \"tests/**/*.test.mjs\"",
     "start": "electron .",
     "replay": "electron . --replay",
     "probe": "node scripts/probe-clis.mjs",
@@ -21,6 +24,7 @@
     "verify:adapters": "node scripts/verify-adapters.mjs",
     "verify:live": "node scripts/verify-live-mesh.mjs",
     "verify:design": "node scripts/verify-ui-design.mjs",
+    "verify:avatars": "npm run preview:avatars && node scripts/verify-avatar-preview.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
     "verify:paging": "node scripts/verify-paging-ui.mjs",
     "verify:memory": "node --expose-gc scripts/verify-history-memory.mjs",
@@ -29,6 +33,8 @@
     "mesh": "node scripts/mesh.mjs",
     "benchmark": "node scripts/benchmark.mjs",
     "package": "node scripts/package.mjs",
+    "seal:native": "node scripts/release-native.mjs",
+    "package:desktop": "node scripts/package.mjs --desktop",
     "install:local": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-local.ps1"
   },
   "dependencies": {
@@ -36,11 +42,16 @@
     "react-dom": "19.2.0"
   },
   "devDependencies": {
+    "@decimalturn/toml-patch": "3.3.6",
     "@fontsource-variable/geist": "5.3.1",
+    "@types/node": "24.19.4",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
     "electron": "42.11.18",
     "esbuild": "0.28.1",
     "playwright": "1.58.2",
-    "prettier": "3.8.1",
-    "reicon-react": "1.2.7"
+    "reicon-react": "1.2.7",
+    "typescript": "5.9.3",
+    "yaml": "2.9.0"
   }
 }

@@ -64,13 +64,8 @@
 .mini-agent .avatar-bubble {
   min-width: 8px;
 }
-.float-error {
-  position: absolute;
-  inset: auto 8px 4px;
-  background: var(--surface-1);
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.floater .float-error {
+  color: var(--danger);
 }
 .dock-ball-shell {
   height: 100%;

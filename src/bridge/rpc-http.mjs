@@ -1,50 +1,72 @@
+import { asError, isAbortError, observeSafely } from "./system-errors.mjs";
+import { decodeRpcRequest, encodeRpcResult } from "./rpc-protocol.mjs";
 import { addAbortListener } from "node:events";
 
 const MAX_REQUEST_BYTES = 65536;
 
+/**
+ * @param {import("node:http").IncomingMessage} request
+ * @param {AbortSignal} signal
+ * @returns {Promise<ReturnType<typeof decodeRpcRequest>>}
+ */
 function readRpcBody(request, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
+    /** @type {Buffer[]} */
     const chunks = [];
     let bytes = 0;
-    const finish = (error, value) => {
+    const detach = () => {
       request.off("readable", onReadable);
       request.off("end", onEnd);
-      request.off("error", onError);
+      request.off("error", fail);
       request.off("close", onClose);
       cancellation[Symbol.dispose]();
-      if (error) reject(error);
-      else resolve(value);
+    };
+    /** @param {unknown} reason */
+    const fail = (reason) => {
+      detach();
+      reject(reason);
     };
     const onReadable = () => {
       for (let chunk; (chunk = request.read()) !== null;) {
         bytes += chunk.length;
         if (bytes > MAX_REQUEST_BYTES) {
-          finish(new Error("REQUEST_TOO_LARGE"));
+          fail(new Error("REQUEST_TOO_LARGE"));
           return;
         }
         chunks.push(chunk);
       }
     };
     const onEnd = () => {
+      detach();
       try {
-        finish(null, JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")));
+        resolve(decodeRpcRequest(Buffer.concat(chunks, bytes)));
       } catch (error) {
-        finish(error);
+        reject(error);
       }
     };
-    const onError = (error) => finish(error);
-    const onClose = () => finish(new Error("RPC_REQUEST_CLOSED"));
+    const onClose = () => fail(new Error("RPC_REQUEST_CLOSED"));
     // Stop consuming the request and leave its socket open for the error response.
-    const cancellation = addAbortListener(signal, () => finish(signal.reason));
+    const cancellation = addAbortListener(signal, () => fail(signal.reason));
     request.on("readable", onReadable);
     request.once("end", onEnd);
-    request.once("error", onError);
+    request.once("error", fail);
     request.once("close", onClose);
   });
 }
 
+/**
+ * @template Scope
+ * @param {import("node:http").IncomingMessage} request
+ * @param {import("node:http").ServerResponse} response
+ * @param {{
+ *   rpc: (method: string, params: object, scope: Scope, options: {signal: AbortSignal}) => unknown,
+ *   scope: Scope, scopeSignal?: AbortSignal, audit: (error: Error) => void,
+ *   shutdownSignal: AbortSignal
+ * }} options
+ */
 export async function handleRpcHttp(request, response, { rpc, scope, scopeSignal, audit, shutdownSignal }) {
+  /** @type {import("node:http").OutgoingHttpHeaders} */
   const headers = { "Content-Type": "application/json" };
   const connection = new AbortController();
   const cancel = () => connection.abort();
@@ -59,16 +81,17 @@ export async function handleRpcHttp(request, response, { rpc, scope, scopeSignal
     const input = await readRpcBody(request, intake);
     intake.throwIfAborted();
     admitted = true;
-    const result = await rpc(input.method, input.params || {}, scope, { signal: connection.signal });
-    payload = JSON.stringify({ result });
-  } catch (error) {
-    if (connection.signal.aborted && (!admitted || error.name === "AbortError")) return;
-    if (!admitted && scopeSignal?.aborted && error === scopeSignal.reason) {
+    const result = await rpc(input.method, input.params, scope, { signal: connection.signal });
+    payload = encodeRpcResult(result);
+  } catch (reason) {
+    if (connection.signal.aborted && (!admitted || isAbortError(reason))) return;
+    if (!admitted && scopeSignal?.aborted && reason === scopeSignal.reason) {
       status = 403;
     } else {
-      audit(error);
+      const error = asError(reason, "RPC_FAILED");
       status = 400;
       payload = JSON.stringify({ error: error.message });
+      observeSafely(() => audit(error));
     }
     if (!request.complete) headers.Connection = "close";
   } finally {

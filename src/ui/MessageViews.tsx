@@ -1,48 +1,44 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRendererReads } from "./use-renderer-reads";
 import { AgentAvatar } from "./AgentAvatar";
 import { Icon } from "./Icon";
-import { replayMissingReference } from "../desktop/request-contract.mjs";
 import {
   contentReferenceKey,
+  messageBodyText,
   messageContentReference,
-  readContentReference,
   type ReferenceResult,
-} from "./content-references.mjs";
-import { names } from "./model.mjs";
+} from "./content-references.ts";
+import type { ComponentProps } from "react";
+import type { DesktopParams } from "../desktop/renderer-api";
+import type { Message } from "./note-model";
+import type { arrivalCues } from "./arrivals";
+import type { messagePageControls, TimelineRound } from "./presentation";
+import { agentName, collaborationTitle, journalTimestamp, messageRouteLabel, type Point, type StageSize } from "./presentation";
 
-const api = window.bridge;
-function useMessageBody(message: any, open: boolean) {
+function useMessageBody(message: Message, open: boolean) {
+  const { readReference } = useRendererReads();
   const [result, setResult] = useState<
     (ReferenceResult & { key: string }) | null
   >(null);
-  const ref = useMemo(
-    () => messageContentReference(message),
-    [message.full_ref, message.body],
-  );
+  const ref = useMemo(() => messageContentReference(message), [message]);
   const key = contentReferenceKey(ref);
   const current = result?.key === key ? result : null;
-  const fullText = current?.status === "ready" ? current.text : null;
+  const body = messageBodyText(message, ref, current);
+  const { copyText } = body;
   useEffect(() => {
-    if (!open || fullText !== null || key === null) return;
+    if (!open || copyText !== undefined || key === null) return;
     let disposed = false;
     setResult(null);
-    readContentReference(ref).then((next) => {
+    readReference(ref).then((next) => {
       if (!disposed) setResult({ ...next, key });
     });
     return () => {
       disposed = true;
     };
-  }, [open, fullText, key]);
-  return {
-    text:
-      fullText ??
-      (current?.status === "missing"
-        ? replayMissingReference
-        : message.body || "（空消息）"),
-    loadFailed: current?.status === "failed",
-    copyText: ref ? fullText : (message.body ?? ""),
-  };
+  }, [open, copyText, key, readReference]);
+  return body;
 }
+
 export function MessageChip({
   message,
   x,
@@ -51,10 +47,16 @@ export function MessageChip({
   open,
   onToggle,
   onDetails,
-}: any) {
-  const { text, loadFailed } = useMessageBody(message, open);
+}: Point & {
+  message: Message;
+  stage: StageSize;
+  open: boolean;
+  onToggle: () => void;
+  onDetails: () => void;
+}) {
+  const { preview, failure } = useMessageBody(message, open);
   const result = message.type === "result";
-  const label = `${names[message.from]} 到 ${names[message.to]} ${result ? "结果" : "请求"}`;
+  const label = `${agentName(message.from)} 到 ${agentName(message.to)} ${result ? "结果" : "请求"}`;
   const panelId = `message-popover-${message.seq}`;
   const panelWidth = Math.min(304, stage.width - 16);
   const above = y >= stage.height / 2;
@@ -120,8 +122,8 @@ export function MessageChip({
           </button>
         </header>
         <div className="message-popover-body" tabIndex={0}>
-          {text}
-          {loadFailed && <small>完整正文暂时无法读取</small>}
+          {preview}
+          {failure && <small>{failure}</small>}
         </div>
         <button
           type="button"
@@ -138,14 +140,22 @@ export function MessageChip({
 
 export function TimelineMessage({
   message,
-  icons,
   fresh,
   pulse,
   onDetails,
-}: any) {
+  onCopy,
+}: {
+  message: Message;
+  fresh: boolean;
+  pulse?: ComponentProps<typeof AgentAvatar>["pulse"];
+  onDetails: () => void;
+  onCopy: (text: string) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
-  const { text, loadFailed, copyText } = useMessageBody(message, expanded);
+  const { preview, failure, copyText } = useMessageBody(message, expanded);
   const result = message.type === "result";
+  const route = messageRouteLabel(message);
+  const timestamp = journalTimestamp(message.time);
   return (
     <details
       className={`timeline-entry ${fresh ? "timeline-new" : ""}`}
@@ -154,24 +164,16 @@ export function TimelineMessage({
       <summary className="timeline-row">
         <AgentAvatar
           agent={message.from}
-          icons={icons}
           state={result ? "done" : "idle"}
           pulse={pulse}
           phase={message.seq}
         />
         <span className="timeline-heading">
-          <b title={`${names[message.from]} → ${names[message.to]}`}>
-            {names[message.from]} → {names[message.to]}
-          </b>
+          <b title={route}>{route}</b>
           <span className={`message-type ${result ? "result" : ""}`}>
             {result ? "结果" : "请求"}
           </span>
-          <time
-            dateTime={message.time}
-            title={new Date(message.time).toLocaleString("zh-CN")}
-          >
-            {new Date(message.time).toLocaleTimeString("zh-CN")}
-          </time>
+          <time {...timestamp.attributes}>{timestamp.clock}</time>
           <Icon name="chevron" />
         </span>
         <span className="timeline-excerpt" title={message.body}>
@@ -179,14 +181,14 @@ export function TimelineMessage({
         </span>
       </summary>
       <div className="timeline-content">
-        <pre>{text}</pre>
-        {loadFailed && <small>完整正文暂时无法读取</small>}
+        <pre>{preview}</pre>
+        {failure && <small>{failure}</small>}
         <div className="timeline-actions">
           <button
             className="text-button"
-            disabled={copyText === null}
+            disabled={copyText === undefined}
             onClick={() => {
-              if (copyText !== null) api.copy(copyText);
+              if (copyText !== undefined) onCopy(copyText);
             }}
           >
             <Icon name="copy" />
@@ -198,5 +200,79 @@ export function TimelineMessage({
         </div>
       </div>
     </details>
+  );
+}
+
+export function RoundTimeline({
+  rounds, controls, busy, isFresh, cue, onCopy, onMessage, onRound, onPage,
+}: {
+  rounds: readonly TimelineRound[];
+  controls: ReturnType<typeof messagePageControls>;
+  busy: boolean;
+  isFresh: ReturnType<typeof arrivalCues>["fresh"];
+  cue: ReturnType<typeof arrivalCues>["cue"];
+  onCopy: (text: string) => void;
+  onMessage: (message: Message) => void;
+  onRound: (id: string) => void;
+  onPage: (page: DesktopParams["historyPage"]) => void;
+}) {
+  return (
+    <>
+      {rounds.map(({ round, entries }, index) => (
+        <details
+          className="timeline-round"
+          key={round.id}
+          open={index === 0}
+        >
+          <summary>
+            <Icon name="chevron" />
+            <span title={collaborationTitle(round)}>{collaborationTitle(round)}</span>
+            <small>
+              {index === 0 ? "本轮" : "历史轮次"} · {entries.length} 条
+            </small>
+          </summary>
+          <div className="timeline-track">
+            {entries.length === 0 &&
+              (index === 0 ? (
+                <p className="empty">此页没有消息</p>
+              ) : (
+                <button
+                  className="text-button"
+                  onClick={() => onRound(round.id)}
+                >
+                  按页查看此轮消息
+                </button>
+              ))}
+            {entries.map((m) => (
+              <TimelineMessage
+                key={m.seq}
+                message={m}
+                fresh={isFresh(m.id)}
+                onCopy={onCopy}
+                pulse={
+                  m.type === "result"
+                    ? cue({ key: m.id, type: "done" })
+                    : undefined
+                }
+                onDetails={() => onMessage(m)}
+              />
+            ))}
+          </div>
+        </details>
+      ))}
+      {controls.length > 0 && (
+        <div className="history-page-controls">
+          {controls.map(({ label, page }) => (
+            <button
+              key={label}
+              disabled={busy || !page}
+              onClick={() => page && onPage(page)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </>
   );
 }

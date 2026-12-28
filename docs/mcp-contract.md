@@ -4,27 +4,82 @@ All harnesses use `src/bridge/mcp.mjs`; do not fork tool names or invent transpo
 The bridge is the authority; MCP is an optional producer of richer events. JSONL CLI
 observation, UI launch, control, journaling and replay work without MCP.
 
+Each stdio line carries one JSON-RPC message. Notifications have no response
+and cannot dispatch tools. Malformed JSON and invalid requests affect only
+their own line. Tool arguments must be an object when supplied. An absent
+or null arguments field means an empty object. Tool failures use isError
+with a text result.
+
 | Tool                   | Parameters (required in bold)                                    | Authoritative event            |
 | ---------------------- | ---------------------------------------------------------------- | ------------------------------ |
-| mesh_create            | **cwd, goal**, project_id, title, participants[], upstream, budget_profile, budget, execution{agent:{model,reasoning_effort}} | collaboration.started |
+| mesh_create            | **cwd, goal**, request_id, project_id, title, reviewer, participants[], upstream, upstream_sha256, budget_profile, budget, execution{agent:{model,reasoning_effort}} | collaboration.started |
 | mesh_send              | **to, body**, collab_id, epoch, id, write_scope[], routing{kind,complexity,acceptance}, execution{model,reasoning_effort} | message.sent, task.queued |
 | mesh_models            | **to**, cwd, model                                               | actual CLI catalog; no model turn |
 | mesh_budget            | collab_id, epoch; for updates: profile and/or budget, **reason** | read only or budget.updated |
 | mesh_check / mesh_wait | **task_id**, ms ≤10000 for wait                                  | read only                      |
-| mesh_deliver           | **task_id, path**, collab_id, epoch, summary, shared             | artifact.delivered + manifest  |
+| mesh_deliver           | **task_id, path**, request_id, collab_id, epoch, summary, shared             | artifact.delivered + manifest  |
 | mesh_progress          | **text**, task_id, collab_id, epoch                              | agent.progress (self_reported) |
 | mesh_decision          | **text**, collab_id, epoch                                       | decision.recorded              |
 | mesh_complete          | **summary**, collab_id, epoch, artifacts[{path,sha256}]          | agent.completion_reported / review.requested |
 | mesh_review            | **accept**, feedback, collab_id, epoch; designated reviewer only | review.recorded                |
 | mesh_status            | none                                                             | read only                      |
 
+Only a caller that already has mesh_create can designate an optional reviewer
+(user by default, or an identified worker kind). Managed workers cannot create
+a round. Tool arguments must follow tools/list, including nested objects and
+array items. In 5.0.x an otherwise successful call with undeclared fields
+preserves the JSON result in the first content item and appends a text warning
+naming the first unknown field. Starting in 5.1 such requests fail with
+UNDECLARED_ARGUMENT before dispatch. Existing validation and identity checks
+still apply during the transition.
+
+Use a nonblank request_id for each mesh_deliver operation. Repeating the same
+request returns the recorded event_id and original digest even if the file changed.
+After a round stops, only an owner can retrieve an existing receipt with
+the original parameters. This read cannot publish files or restart work.
+A revoked grant stays revoked. Submit changed files with a new ID in a live round. Conflicting reuse
+returns IDEMPOTENCY_CONFLICT. Without a key each declaration is a new version.
+The journal is authoritative. A receipt with manifest_pending means the file
+list will be rebuilt in the background. This does not constitute approval.
+
+For a new creation, the owner can allocate a nonblank request_id. Keep that
+identifier and the parameters until the receipt arrives. A retry returns the
+original collaboration in its current state, including after a daemon restart.
+Reusing the key for different normalized inputs returns IDEMPOTENCY_CONFLICT.
+The note uses its first dispatch ID in a separate creation namespace. An edited
+or new draft gets a new identity. Older clients can still omit the key.
+
 Managed CLI sessions receive a collaboration/epoch/agent scoped capability token.
+The command-line client keeps this grant for nested calls. A managed host with
+a missing grant cannot open the user descriptor, even for installation checks.
+In 5.0 their snapshot contains the assigned collaboration and its project only.
+Shared activity samples are withheld. Status shows CLI availability without local
+commands, paths or launch arguments. Use the owner interface for full diagnostics.
+A content address alone grants no access. The bridge requires a recorded output,
+command, message or result in this round, or its published handoff. Use explicit
+handoff to carry context into another round. Clients relying on broader replies
+must use owner tooling outside workers during the 5.0 transition.
 Scope is enforced by the bridge, not by model instructions. User stop/review control
 is deliberately absent. The UI calls the owner's local control API directly.
 Unmanaged harnesses use the current-user endpoint token and must provide collab_id.
+Progress and decision reports require text and a live collaboration. When supplied,
+the epoch must match. The bridge retains up to 500 UTF-16 code units of progress
+and 2,000 of a decision.
 When an SDK filters inherited environment variables, the bridge binds the real
 MCP process ancestry to a live managed CLI Job host and returns the credential
-assigned to that worker at launch. Starting host retirement closes new bindings.
+assigned to that worker at launch. The first binding checks the live host and its
+creation time against registration, then pins the complete UTC value for every
+subsequent bind. Host exit or retirement revokes that grant and its pending reads.
+Only the PID denial remains for the lifetime of the daemon. A fresh registration
+can replace it. Cursor rotates the grant for each process while retaining its
+verified conversation and profile. Starting host retirement closes new bindings.
+Only an explicit null ancestry result selects unmanaged access. Unregistered
+job hosts cannot acquire owner privileges through a filtered SDK. Model and
+protocol probes receive the local CLI profile with no worker credentials.
+They cannot start an owner client. Explicit MCP handshake tests use a separate
+stdio transport and preserve the selected harness's identity. A missing or
+malformed grant stops startup. The grant must name the verified endpoint and
+use a separate worker token. Older replies may omit agent and delegate_depth.
 `mesh_status.mesh` reports actor, binding (`explicit`, `process`, `unmanaged`),
 collab_id, epoch and delegate_depth. Managed sessions hide mesh_create; requests
 derive delegation depth from the active task and cannot exceed A→B→C (depth 2).
@@ -156,3 +211,23 @@ Fallback: MCP connection failure must be visible in CLI diagnostics. Task replie
 commands and native usage still arrive via the adapter. Users can declare artifacts
 and submit/accept review via the local application/API. No failed MCP request is
 silently retried or reinterpreted as successful delivery.
+
+### Continuing restricted history
+
+The bridge refuses new assignments and explicit retries when a round has no epoch, or its epoch cannot advance within the safe integer range. Existing work can report outcomes. Emergency stop still closes the round and revokes its grants without inventing a missing number or wrapping a large one. To continue, close the original, wait for cleanup, preview the current handoff and send its exact SHA-256 in `upstream_sha256` with `upstream` to `mesh_create`. A changed handoff requires a fresh preview. A new collaboration and new CLI sessions are created. Ordinary versioned handoffs keep the original optional interface.
+
+### Project identity
+
+For a new collaboration, an omitted or empty `project_id` selects the default for its resolved working directory. Nonempty identifiers are literal, including whitespace. The bridge compares the resolved identity on retries. Legacy records with no usable project remain unclassified (未归类) and are never reassigned by directory.
+
+### Cost review
+
+`mesh_budget` lists `cost_reviews` separately when a cost is negative or supplied as text. Only measured nonnegative numbers contribute to `usage.cost_usd`. A missing cost is unknown. Review a pending amount against the original provider statement outside the bridge. No production adapter authenticates refunds. No adjustment is automatic.
+
+After a human verifies the statement, only the local owner API (`node scripts/mesh.mjs confirmRefund '<JSON>'` in PowerShell) can record the finding. Submit `collab_id` and the exact `usage_seq`, `agent`, `source`, negative numeric `amount` from a pending review, `currency` set to `USD`, a non-secret provider `reference`, and `confirmed` set to true. Do not put access tokens or invoice contents in this reference. Missing sources, other currencies, mismatches and reused references for the same agent in the round are rejected. A matching retry is idempotent. This appends `usage.adjusted` for reconciliation only. It never raises a budget, schedules work, changes a terminal outcome or modifies past records. Managed workers and MCP tools have no confirmation operation.
+
+### Attempt usage
+
+`mesh_check` and `mesh_wait` expose `usage_attempts` on a metered task. Each started attempt has a one-based number. Its latest durable sample is pending until it completes, fails, times out or is cancelled. Unknown token counts remain null. An agent's context size and occupancy are not measurements of spent tokens. Measured session counters are compared only for the same agent and native session. Repeated or older readings cannot add spend. Where the opening balance is unavailable only a measured local amount or observed increase can count.
+
+Admission includes open measurements and any result currently being committed. The totals in `mesh_budget.usage` contain settled amounts. An exhausted budget never interrupts an admitted attempt, its authorized hard-limit recovery or a result notification. A stop settles the last durable sample on task cancellation and ignores late output. No old history is re-billed.

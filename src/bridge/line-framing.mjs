@@ -1,3 +1,4 @@
+/** @param {{ maxBytes?: number, onOverflow?: () => void }} [options] */
 export function createLineFramer({ maxBytes, onOverflow } = {}) {
   let pending = "";
   let pendingBytes = 0;
@@ -10,6 +11,7 @@ export function createLineFramer({ maxBytes, onOverflow } = {}) {
     return line;
   }
 
+  /** @param {string} fragment */
   function append(fragment) {
     if (maxBytes !== undefined) {
       pendingBytes += Buffer.byteLength(fragment);
@@ -28,6 +30,7 @@ export function createLineFramer({ maxBytes, onOverflow } = {}) {
     get overflowed() {
       return overflowed;
     },
+    /** @param {string} text */
     *push(text) {
       if (overflowed) return;
       let start = 0;

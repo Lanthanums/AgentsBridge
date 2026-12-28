@@ -1,21 +1,53 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import fs, { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as settle } from "node:timers/promises";
+import { mockBuiltin, restoreBuiltins } from "./fixtures/builtin-mocks.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
+import { processPresence } from "../native/process-tree.mjs";
+import { waitForPidMarker } from "../scripts/pid-marker.mjs";
+import { Adapter } from "../src/bridge/adapters/base.mjs";
 import { CursorAdapter } from "../src/bridge/adapters/cursor.mjs";
 import { createAdapter } from "../src/bridge/adapters/index.mjs";
 import { dataHome } from "../src/bridge/paths.mjs";
 import { createModelCatalog } from "../src/bridge/execution-options.mjs";
 import { cliCapabilitiesPath, cliFingerprint } from "../src/bridge/probed.mjs";
 import { Rpc } from "../src/bridge/process.mjs";
-import { WorkerRuntime } from "../src/bridge/worker-runtime.mjs";
+import { WorkerRuntime, workerLaunchOptions } from "../src/bridge/worker-runtime.mjs";
+
+test("worker retirement uses the adapter's host and connection contract without transport access", async () => {
+  const providers = [];
+  const runtime = new WorkerRuntime(() => {
+    const adapter = new class extends EventEmitter {
+      get rpc() { throw new Error("private RPC"); }
+      get child() { throw new Error("private native child"); }
+      hostPid = 114 + providers.length;
+      disconnected = false;
+      get acceptsMcpBinding() { return !this.disconnected; }
+      start() {}
+      destroy() { this.hostPid = null; }
+    }();
+    providers.push(adapter);
+    return adapter;
+  });
+  const receive = () => {};
+  const options = () => ({ env: { AGENTSBRIDGE_TOKEN: "grant" } });
+  await runtime.attach(receive, options);
+  assert.deepEqual(runtime.mcpBinding, { pid: 114, token: "grant" });
+  runtime.detach(receive);
+  providers[0].disconnected = true;
+  assert.equal(runtime.mcpBinding, null);
+  await runtime.attach(receive, options);
+  assert.equal(providers[0].hostPid, null);
+  assert.deepEqual(runtime.mcpBinding, { pid: 115, token: "grant" });
+  await runtime.terminate();
+  assert.equal(providers[1].hostPid, null);
+});
 
 test("MCP binding closes at retirement and stays closed through failed cleanup", async () => {
-  const adapter = new EventEmitter();
+  const adapter = new Adapter("dsh", { command: process.execPath });
   const child = { pid: 100, exitCode: null };
   adapter.rpc = { child, dead: false };
   adapter.start = () => {};
@@ -40,21 +72,18 @@ test("MCP binding closes at retirement and stays closed through failed cleanup",
 });
 
 test("a reused Cursor adapter verifies capabilities before each new process", async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "ab-cursor-launch-evidence-"));
+  const cwd = fixtureDirectory("ab-cursor-launch-evidence-");
   const entry = join(cwd, "supplier.mjs");
   const marker = join(cwd, "replacement-launched");
   const spec = { available: true, command: process.execPath, args: [entry] };
   let report, adapter;
   t.after(async () => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
+    restoreBuiltins(t);
     await adapter?.destroy();
-    rmSync(cwd, { recursive: true, force: true });
   });
   const call = fs.readFileSync;
-  t.mock.method(fs, "readFileSync", (path, ...args) =>
+  mockBuiltin(t, fs, "readFileSync", (path, ...args) =>
     path === cliCapabilitiesPath(dataHome) ? report : call(path, ...args));
-  syncBuiltinESMExports();
   const verifyCurrent = () => {
     report = JSON.stringify({ agents: { cursor: { verified: true, fingerprint: cliFingerprint(spec) } } });
   };
@@ -63,6 +92,8 @@ test("a reused Cursor adapter verifies capabilities before each new process", as
     console.log(JSON.stringify({ type: "result", session_id: "fixture", is_error: false, result: "ok" }));
   `;
   writeFileSync(entry, reply);
+  report = JSON.stringify({ agents: { cursor: { verified: "false", fingerprint: cliFingerprint(spec) } } });
+  assert.throws(() => createAdapter("cursor", { specs: { cursor: spec } }), /CLI_CAPABILITIES_CHANGED/);
   verifyCurrent();
   adapter = createAdapter("cursor", { specs: { cursor: spec } });
   await adapter.start({ cwd });
@@ -80,7 +111,7 @@ test("a reused Cursor adapter verifies capabilities before each new process", as
 
 for (const shared of [false, true]) {
   test(`stopping Cursor configuration ${shared ? "leaves the shared catalog alive" : "drains its exclusive catalog"}`, { timeout: 12000 }, async (t) => {
-    const cwd = mkdtempSync(join(tmpdir(), "ab-cursor-worker-catalog-"));
+    const cwd = fixtureDirectory("ab-cursor-worker-catalog-");
     const script = join(cwd, "catalog.mjs");
     const pidPath = join(cwd, "supplier.pid");
     const release = join(cwd, "release");
@@ -105,9 +136,7 @@ for (const shared of [false, true]) {
       runtime.configure({ model: "fixture", reasoning_effort: "low" }),
       { name: "AbortError" },
     );
-    const started = AbortSignal.timeout(5000);
-    while (!existsSync(pidPath)) await delay(20, undefined, { signal: started });
-    const supplierPid = Number(readFileSync(pidPath, "utf8"));
+    const supplierPid = await waitForPidMarker(pidPath, { timeout: 5000 });
     const remaining = shared
       ? catalog.query({ to: "cursor", cwd, model: "fixture", specs: { cursor: spec } })
       : null;
@@ -116,11 +145,11 @@ for (const shared of [false, true]) {
     await runtime.terminate(true);
     await configured;
     if (remaining) {
-      assert.doesNotThrow(() => process.kill(supplierPid, 0));
+      assert.equal(processPresence(supplierPid), "running");
       writeFileSync(release, "");
       assert.equal((await remaining).models[0].variants.low, "fixture-low");
     }
-    assert.throws(() => process.kill(supplierPid, 0), { code: "ESRCH" });
+    assert.equal(processPresence(supplierPid), "exited");
     assert.deepEqual(events, []);
   });
 }
@@ -150,6 +179,72 @@ test("a failed Cursor catalog cleanup keeps its explicit retry", async () => {
   await assert.rejects(runtime.terminate(), (error) => error === failure);
   await runtime.terminate();
   assert.equal(retries, 2);
+});
+
+for (const mode of ["options", "throw", "reject"]) {
+  test(`a failed worker startup (${mode}) seals its binding and commands before disposal`, async () => {
+    const failure = new Error("start failed");
+    const adapters = [];
+    let attempts = 0;
+    const runtime = new WorkerRuntime(() => {
+      const first = !adapters.length;
+      const adapter = Object.assign(new EventEmitter(), {
+        hostPid: first ? 101 : 102, acceptsMcpBinding: true, disconnected: false,
+        start() {
+          if (!first) return "replacement";
+          if (mode === "throw") throw failure;
+          return Promise.reject(failure);
+        },
+        configure() { assert.fail("configuration reached failed worker"); },
+        send() { assert.fail("command reached failed worker"); },
+        async destroy() {
+          if (first && ++attempts === 1) throw new Error("still alive");
+          this.hostPid = null;
+        },
+      });
+      adapters.push(adapter);
+      return adapter;
+    });
+    const receive = () => {};
+    const options = () => ({ cwd: ".", env: { AGENTSBRIDGE_TOKEN: "grant" } });
+    const attach = () => runtime.attach(receive, options);
+    if (mode === "reject") await assert.rejects(attach(), (error) => error === failure);
+    else assert.throws(() => runtime.attach(receive, () => {
+      if (mode === "options") throw failure;
+      return options();
+    }), (error) => error === failure);
+    assert.equal(runtime.mcpBinding, null);
+    assert.equal(runtime.liveHostPid, 101);
+    assert.throws(() => runtime.configure({}), /CLI_SESSION_CLOSED/);
+    assert.throws(() => runtime.send("late"), /CLI_SESSION_CLOSED/);
+    await assert.rejects(attach(), /still alive/);
+    assert.equal(adapters.length, 1);
+    assert.equal(runtime.mcpBinding, null);
+    assert.equal(await attach(), "replacement");
+    assert.equal(adapters[0].listenerCount("event"), 0);
+    assert.deepEqual(runtime.mcpBinding, { pid: 102, token: "grant" });
+    await runtime.terminate();
+  });
+}
+
+test("a worker being initialized cannot be reused or sent a prompt early", async () => {
+  const opening = Promise.withResolvers();
+  const adapter = Object.assign(new EventEmitter(), {
+    start() { return opening.promise; },
+    send() { return "ready"; },
+    destroy() {},
+  });
+  const runtime = new WorkerRuntime(() => adapter);
+  const attach = () => runtime.attach(() => {}, () => ({ cwd: "." }));
+  const first = attach();
+  assert.throws(attach, /CLI_SESSION_BUSY/);
+  assert.equal(adapter.listenerCount("event"), 1);
+  assert.throws(() => runtime.configure({}), /CLI_SESSION_BUSY/);
+  assert.throws(() => runtime.send("early"), /CLI_SESSION_BUSY/);
+  opening.resolve("session");
+  assert.equal(await first, "session");
+  assert.equal(runtime.send("next"), "ready");
+  await runtime.terminate();
 });
 
 test("deadline and stop share an in-flight interrupt, then a failed attempt can be retried", async () => {
@@ -241,6 +336,48 @@ for (const startupFailure of [null, new Error("late startup failed after acquisi
   });
 }
 
+test("startup settlement preserves native confirmation queued with the session", async () => {
+  const opening = Promise.withResolvers();
+  const observed = [];
+  const adapter = Object.assign(new EventEmitter(), {
+    start() { return opening.promise; },
+    configure() { observed.push("configure"); },
+    destroy() {},
+  });
+  const runtime = new WorkerRuntime(() => adapter);
+  const started = runtime.attach(() => {}, () => ({}));
+  const confirmation = opening.promise.then(() => queueMicrotask(() => observed.push("confirmed")));
+  opening.resolve("id");
+  assert.equal(await started, "id");
+  runtime.configure({});
+  await confirmation;
+  assert.deepEqual(observed, ["confirmed", "configure"]);
+  await runtime.terminate();
+});
+
+test("retirement settles before the next turn queued after listener removal", async () => {
+  const removed = Promise.withResolvers();
+  const adapter = new EventEmitter();
+  adapter.start = async () => {};
+  adapter.destroy = async () => {};
+  adapter.on("removeListener", (name) => {
+    if (name === "event") removed.resolve();
+  });
+  const runtime = new WorkerRuntime(() => adapter);
+  await runtime.attach(() => {}, () => ({}));
+  const order = [];
+  const following = removed.promise.then(() => {
+    order.push("detached");
+    queueMicrotask(() => order.push("next"));
+  });
+  const retirement = runtime.terminate();
+  assert.equal(runtime.terminate(true), retirement);
+  await retirement;
+  order.push("retired");
+  await following;
+  assert.deepEqual(order, ["detached", "retired", "next"]);
+});
+
 test("confirmed retirement closes an adapter once and forces a new session adapter", async () => {
   const adapters = [];
   let closes = 0;
@@ -268,7 +405,7 @@ test("a retired process loses its PID and a delayed interrupt failure stays with
   const closeReplacement = Promise.withResolvers();
   const adapters = [];
   const runtime = new WorkerRuntime(() => {
-    const adapter = new EventEmitter();
+    const adapter = new Adapter("dsh", { command: process.execPath });
     adapter.rpc = {
       dead: false,
       child: { pid: 100 + adapters.length, exitCode: null, signalCode: null },
@@ -316,13 +453,12 @@ test("a broken RPC transport keeps its process owned until the replacement can s
   const runtime = new WorkerRuntime(() => {
     const previous = workers.at(-1)?.rpc.child;
     if (previous) previousExited = previous.exitCode !== null || Boolean(previous.signalCode);
-    const adapter = new EventEmitter();
+    const adapter = new Adapter("dsh", { command: process.execPath });
     adapter.start = () => {
       adapter.rpc = new Rpc({ available: true, command: process.execPath }, [
         "-e", "setInterval(() => {}, 1000)",
       ]);
     };
-    adapter.destroy = () => adapter.rpc.destroy();
     workers.push(adapter);
     return adapter;
   });
@@ -344,7 +480,7 @@ test("a broken RPC transport keeps its process owned until the replacement can s
 });
 
 test("a stopped task does not start a replacement after draining its broken transport", async () => {
-  const adapter = new EventEmitter();
+  const adapter = new Adapter("dsh", { command: process.execPath });
   const cleanup = Promise.withResolvers();
   const draining = Promise.withResolvers();
   let allocations = 0;
@@ -403,4 +539,233 @@ test("native termination reports a usable error and preserves a meaningful origi
   assert.equal(observed.length, 1);
   assert.equal(observed[0].message, "native interrupt refused");
   assert.equal(observed[0].cause, "native interrupt refused");
+});
+
+test("a standalone launch keeps task identity without a daemon credential", () => {
+  const launch = workerLaunchOptions(
+    { id: "round", cwd: "project", participants: { kimi: { session_id: "verified" } } },
+    { to: "kimi", epoch: 2, delegate_depth: 1 },
+  );
+  assert.deepEqual(launch, {
+    cwd: "project",
+    sessionId: "verified",
+    env: { AGENTSBRIDGE_COLLAB_ID: "round", AGENTSBRIDGE_EPOCH: "2", AGENTSBRIDGE_AGENT: "kimi", MESH_DEPTH: "1" },
+    mcpServers: [],
+  });
+});
+
+test("worker launch rejects unusable saved identities before issuing endpoint credentials", () => {
+  let issued = 0;
+  const launch = (session_id) => workerLaunchOptions(
+    { id: "current", cwd: ".", participants: { dsh: { session_id } } },
+    { to: "dsh", epoch: 0, delegate_depth: 1 },
+    () => { issued++; },
+  );
+  for (const id of ["   ", false, 0, {}, []])
+    assert.throws(() => launch(id), /SESSION_ID_UNVERIFIABLE/);
+  assert.equal(issued, 0);
+  for (const id of [null, undefined, "", " original "]) assert.equal(launch(id).sessionId, id);
+  assert.equal(issued, 4);
+});
+
+test("Cursor retirement awaits all pending catalog reads and retains every cleanup obligation", async () => {
+  const reads = [];
+  const adapter = new CursorAdapter({ command: "fixture" }, { modelCatalog: {
+    query(_query, options) {
+      const read = Promise.withResolvers();
+      reads.push({ ...read, ...options });
+      return read.promise;
+    },
+  } });
+  await adapter.start({ cwd: "." });
+  const pending = Promise.allSettled([adapter.configure({ model: "a" }), adapter.configure({ model: "b" })]);
+  const retries = [0, 0];
+  const failures = reads.map((_read, index) => ({
+    error: new Error("failed to release " + index),
+    async retry() {
+      if (++retries[index] === 1 && index === 1) throw new Error("still running");
+    },
+  }));
+  const first = adapter.destroy().then(() => "stopped", (error) => error);
+  assert.ok(reads.every((read) => read.signal.aborted));
+  reads[1].onCleanupFailure(failures[1]);
+  reads[1].reject(failures[1].error);
+  const early = await Promise.race([first, settle("pending")]);
+  reads[0].onCleanupFailure(failures[0]);
+  reads[0].reject(failures[0].error);
+  await pending;
+  const failure = await first;
+  assert.equal(early, "pending");
+  assert.equal(failure, failures[1].error);
+  await assert.rejects(adapter.destroy(), /still running/);
+  assert.deepEqual(retries, [1, 1]);
+  await adapter.destroy();
+  assert.deepEqual(retries, [1, 2]);
+});
+
+test("listener removal cannot undo a confirmed native retirement or publish through a captured function", async () => {
+  const errors = [];
+  const events = [];
+  const adapter = Object.assign(new EventEmitter(), {
+    async start() {},
+    async destroy() {},
+    removeAllListeners() { throw null; },
+  });
+  const runtime = new WorkerRuntime(() => adapter, (error) => errors.push(error));
+  await runtime.attach((entry) => events.push(entry), () => ({}));
+  const [captured] = adapter.listeners("event");
+  captured({ type: "activity" });
+  await runtime.terminate();
+  captured({ type: "activity" });
+  assert.equal(events.length, 1);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].message, "WORKER_LISTENER_CLEANUP_FAILED");
+  assert.equal(errors[0].cause, null);
+});
+
+test("detached callbacks stay inert when the same worker and observer are reused", async () => {
+  const adapter = Object.assign(new EventEmitter(), { async start() {}, async destroy() {} });
+  const runtime = new WorkerRuntime(() => adapter);
+  const events = [];
+  const receive = (event) => events.push(event.type);
+  await runtime.attach(receive, () => ({}));
+  const [captured] = adapter.listeners("event");
+  runtime.detach(receive);
+  captured({ type: "idle" });
+  assert.equal(adapter.listenerCount("event"), 0);
+  await runtime.attach(receive, () => ({}));
+  captured({ type: "stale" });
+  adapter.emit("event", { type: "activity" });
+  assert.deepEqual(events, ["activity"]);
+  await runtime.terminate();
+});
+
+test("late adapter notifications preserve synchronous delivery and omit private details from diagnostics", async (t) => {
+  const diagnostics = [];
+  t.mock.method(console, "error", (...args) => diagnostics.push(args));
+  const adapter = new Adapter("dsh", { command: "fixture" });
+  const pending = Promise.withResolvers();
+  const calls = [];
+  adapter.once("event", function () {
+    assert.equal(this, adapter);
+    calls.push("once");
+    return pending.promise;
+  });
+  adapter.on("event", () => calls.push("next"));
+  adapter.emitEvent("text", { text: "one" });
+  adapter.emitEvent("text", { text: "two" });
+  assert.deepEqual(calls, ["once", "next", "next"]);
+  pending.reject(new Error("private reply"));
+  await settle();
+  assert.deepEqual(diagnostics, [["WORKER_EVENT_LISTENER_FAILED"]]);
+});
+
+test("runtime observation cannot reject after detachment or undo successful retirement", async () => {
+  for (const native of [true, false]) {
+    const adapter = Object.assign(native ? new Adapter("dsh", { command: "fixture" }) : new EventEmitter(), {
+      async start() {},
+      async destroy() {},
+      async removeAllListeners() { throw cleanup; },
+    });
+    const errors = [];
+    const cleanup = new Error("secondary cleanup");
+    const runtime = new WorkerRuntime(() => adapter, error => errors.push(error));
+    const delayed = Promise.withResolvers();
+    const receive = () => delayed.promise;
+    await runtime.attach(receive, () => ({}));
+    if (native) adapter.emitEvent("text", { text: "private" });
+    else adapter.emit("event", {});
+    runtime.detach(receive);
+    const failure = new Error("failed to record");
+    await runtime.attach(() => { throw failure; }, () => assert.fail("unexpected restart"));
+    assert.throws(() => adapter.emit("event", {}), error => error === failure);
+    await runtime.terminate();
+    await settle();
+    assert.deepEqual(errors, [cleanup]);
+    const rejected = new Error("late rejection");
+    delayed.reject(rejected);
+    await settle();
+    assert.deepEqual(errors, [cleanup, rejected]);
+    assert.equal(runtime.mcpBinding, null);
+  }
+});
+
+test("interrupt does not wait for a provider notification or let its failure replace native teardown", async (t) => {
+  t.mock.method(console, "error", assert.fail);
+  const adapter = new Adapter("dsh", { command: "fixture" });
+  const failure = new Error("native teardown");
+  for (const sync of [true, false]) {
+    const pending = Promise.withResolvers();
+    const steps = [];
+    adapter.notifyInterrupt = () => {
+      steps.push("cancel");
+      if (sync) throw new Error("private cancellation");
+      return pending.promise;
+    };
+    adapter.destroy = () => { steps.push("destroy"); throw failure; };
+    const result = adapter.interrupt();
+    assert.deepEqual(steps, ["cancel", "destroy"]);
+    await assert.rejects(result, error => error === failure);
+    if (!sync) pending.reject(new Error("late private cancellation"));
+    await settle();
+  }
+});
+
+test("a deadline failure callback preserves synchronous throws and observes later rejections", async () => {
+  const termination = new Error("could not stop");
+  const adapter = Object.assign(new EventEmitter(), {
+    async start() {},
+    async interrupt() { throw termination; },
+    async destroy() {},
+  });
+  const reports = [];
+  const runtime = new WorkerRuntime(() => adapter, error => reports.push(error));
+  const failure = new Error("could not report");
+  await runtime.attach(() => {}, () => ({}));
+  await assert.rejects(runtime.interruptAfterDeadline(() => { throw failure; }), error => error === failure);
+  const late = Promise.withResolvers();
+  await runtime.interruptAfterDeadline(error => {
+    assert.equal(error, termination);
+    return late.promise;
+  });
+  await runtime.terminate();
+  late.reject(failure);
+  await settle();
+  assert.deepEqual(reports, [failure]);
+});
+
+test("a fresh per-turn host rotates the launch grant without replacing the verified session", async () => {
+  const hosts = [], grants = [];
+  const adapter = new class extends EventEmitter {
+    hostPid = null;
+    acceptsMcpBinding = true;
+    disconnected = false;
+    start(options) { this.session = "original"; this.token = options.env.AGENTSBRIDGE_TOKEN; }
+    renewGrant(options) { this.token = options.env.AGENTSBRIDGE_TOKEN; }
+    onHostExit(exit) { hosts.push(exit); }
+    destroy() { this.hostPid = null; }
+  }();
+  const runtime = new WorkerRuntime(() => adapter);
+  const listener = () => {};
+  const attach = () => runtime.attach(listener, signal => {
+    grants.push(signal);
+    return { env: { AGENTSBRIDGE_TOKEN: "token-" + grants.length } };
+  });
+  await attach();
+  adapter.hostPid = 602;
+  adapter.emit("event", { type: "process_started", data: { pid: 602 } });
+  runtime.detach(listener);
+  hosts[0]();
+  assert(grants[0].aborted);
+  assert.equal(runtime.mcpBinding, null);
+  adapter.hostPid = null;
+  await attach();
+  adapter.hostPid = 602;
+  adapter.emit("event", { type: "process_started", data: { pid: 602 } });
+  hosts[0]();
+  assert.deepEqual(runtime.mcpBinding, { pid: 602, token: "token-2" });
+  assert.equal(adapter.session, "original");
+  const stopping = runtime.terminate();
+  assert(grants[1].aborted);
+  await stopping;
 });

@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import net, { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
 import { startDaemon } from "../src/bridge/daemon.mjs";
 import { uiPipeFor } from "../src/bridge/paths.mjs";
 import { uiLauncher } from "../src/bridge/ui-launcher.mjs";
 
 function launchFixture(t, source, onSpawn) {
-  const root = mkdtempSync(join(tmpdir(), "ab-launch-fixture-"));
+  const root = fixtureDirectory("ab-launch-fixture-");
   const children = [];
   t.after(async () => {
     for (const child of children) {
@@ -19,7 +20,6 @@ function launchFixture(t, source, onSpawn) {
       child.kill();
       await exited;
     }
-    rmSync(root, { recursive: true, force: true });
   });
   writeFileSync(join(root, "package.json"), JSON.stringify({ main: "fixture.cjs" }));
   writeFileSync(join(root, "fixture.cjs"), typeof source === "function" ? source(uiPipeFor(root)) : source);
@@ -206,11 +206,10 @@ test("desktop handoff can replace one candidate after a closing owner releases i
 });
 
 async function fixture(t, options) {
-  const home = mkdtempSync(join(tmpdir(), "ab-ui-launch-"));
+  const home = fixtureDirectory("ab-ui-launch-");
   const daemon = await startDaemon({ home, engineOptions: options });
   t.after(async () => {
     await daemon.close({ preserve: true });
-    rmSync(home, { recursive: true, force: true });
   });
   return {
     ...daemon,
@@ -275,7 +274,7 @@ test("a delayed window fault checks the current epoch after its collaboration ca
   const original = s.engine.create({ cwd: s.home, goal });
   for (let n = 0; n < 17; n++)
     s.engine.create({ cwd: s.home, goal: `Eviction fixture ${n}` });
-  assert.equal(s.engine.collabs.has(original.id), false);
+  assert.equal(s.engine.cachedCollaborationIds().has(original.id), false);
   await s.engine.stop(original.id);
   assert.equal(original.epoch, 1);
   assert.equal(s.engine.get(original.id).epoch, 2);
@@ -286,4 +285,52 @@ test("a delayed window fault checks the current epoch after its collaboration ca
     s.journal.events(0, original.id).some((event) => event.type === "ui.launch_failed"),
     false,
   );
+});
+
+test("launch dismissal retains no history and a later attempt uses the durable close index", async (t) => {
+  const closed = new Set();
+  const observed = [];
+  let dials = 0;
+  const launch = uiLauncher({
+    home: tmpdir(),
+    uiClosed(id) {
+      observed.push(id);
+      return closed.has(id);
+    },
+  });
+  t.mock.method(net, "createConnection", () => {
+    dials++;
+    const socket = new net.Socket();
+    queueMicrotask(() => socket.destroy(Object.assign(new Error("denied"), { code: "EACCES" })));
+    return socket;
+  });
+  const dismissed = launch({ id: "hidden" });
+  const other = launch({ id: "visible" });
+  const result = launch.closed("hidden");
+  closed.add("hidden");
+  await Promise.all([dismissed, assert.rejects(other, /denied/)]);
+  assert.equal(dials, 1);
+  assert.equal(result, undefined);
+  observed.length = 0;
+  await launch({ id: "hidden" });
+  assert.deepEqual(observed, ["hidden"]);
+  assert.equal(dials, 1);
+});
+
+test("a fragmented ready reply is accepted only after its newline", async (t) => {
+  const written = [];
+  const socket = new net.Socket();
+  socket.write = (payload) => { written.push(payload); return true; };
+  t.mock.method(net, "createConnection", () => socket);
+  const launch = uiLauncher({ home: tmpdir(), uiClosed: () => false });
+  const ready = launch({ id: "fragment" });
+  socket.emit("connect");
+  for (const chunk of ["o", "k"]) {
+    socket.emit("data", Buffer.from(chunk));
+    assert.equal(socket.destroyed, false);
+  }
+  socket.emit("data", Buffer.from("\n"));
+  await ready;
+  assert.deepEqual(written, ["ping\n"]);
+  assert.equal(socket.destroyed, true);
 });

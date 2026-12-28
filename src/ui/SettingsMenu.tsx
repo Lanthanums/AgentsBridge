@@ -1,11 +1,35 @@
 import React, { useEffect, useRef, useState } from "react";
-import { insideMenuTriangle } from "./menu-aim.mjs";
+import type { DesktopBridge } from "../desktop/renderer-api";
+import type { Point } from "./presentation";
+import { insideMenuTriangle } from "./menu-aim.ts";
 import { Icon } from "./Icon";
 
+const thresholdKey = "ab.avatarLongSeconds";
+const thresholdRange = { min: 1, max: 3600, step: 1 } as const;
+
+export function useThinkingThreshold() {
+  const [seconds, setSeconds] = useState(() => {
+    const saved = Number(localStorage.getItem(thresholdKey));
+    // Retain in-range legacy values. The editor accepts whole seconds only.
+    return saved >= thresholdRange.min && saved <= thresholdRange.max ? saved : 60;
+  });
+  function save(next: number) {
+    setSeconds(next);
+    localStorage.setItem(thresholdKey, String(next));
+  }
+  return { threshold: seconds, onThreshold: save };
+}
+
 const groups = [
-  { name: "显示", icon: "clock" },
-  { name: "窗口", icon: "window" },
+  { id: "display", name: "显示", icon: "clock" },
+  { id: "window", name: "窗口", icon: "window" },
 ] as const;
+type Group = (typeof groups)[number];
+
+function groupOf(row: HTMLElement | null) {
+  return row ? groups[Number(row.dataset.group)] ?? null : null;
+}
+
 const commands = [
   ["floater", "悬浮条", "shrink"],
   ["dock", "悬浮球", "dock"],
@@ -15,17 +39,15 @@ const commands = [
 export function SettingsMenu({
   threshold,
   onThreshold,
-}: {
-  threshold: number;
-  onThreshold: (seconds: number) => void;
-}) {
+  onWindow,
+}: ReturnType<typeof useThinkingThreshold> & { onWindow: DesktopBridge["window"] }) {
   const [open, setOpen] = useState(false);
-  const [active, setActive] = useState<number | null>(null);
+  const [active, setActive] = useState<Group | null>(null);
   const host = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const submenu = useRef<HTMLDivElement>(null);
-  const origin = useRef<{ x: number; y: number } | null>(null);
-  const pending = useRef<{ id: number; target: number | null } | null>(null);
+  const origin = useRef<Point | null>(null);
+  const pending = useRef<{ id: number; target: Group | null } | null>(null);
   const parents = () =>
     Array.from(
       host.current?.querySelectorAll<HTMLButtonElement>("[data-group]") ?? [],
@@ -35,17 +57,17 @@ export function SettingsMenu({
     if (pending.current) clearTimeout(pending.current.id);
     pending.current = null;
   }
-  function show(index: number | null) {
+  function show(group: Group | null) {
     cancel();
-    setActive(index);
+    setActive(group);
   }
-  function delay(index: number | null) {
-    if (pending.current?.target === index) return;
+  function delay(group: Group | null) {
+    if (pending.current?.target === group) return;
     cancel();
-    if (active === index) return;
+    if (active === group) return;
     pending.current = {
-      target: index,
-      id: window.setTimeout(() => show(index), index === null ? 280 : 160),
+      target: group,
+      id: window.setTimeout(() => show(group), group === null ? 280 : 160),
     };
   }
   function close() {
@@ -79,7 +101,7 @@ export function SettingsMenu({
       return;
     }
     const row = element.closest<HTMLElement>("[data-group]");
-    const next = row ? Number(row.dataset.group) : null;
+    const next = groupOf(row);
     if (
       active !== null &&
       next !== active &&
@@ -97,35 +119,35 @@ export function SettingsMenu({
     origin.current = row ? point : null;
     delay(next);
   }
-  function enter(index: number) {
-    show(index);
+  function enter(group: Group) {
+    show(group);
     requestAnimationFrame(() =>
       submenu.current?.querySelector<HTMLElement>("input,button")?.focus(),
     );
   }
   function keys(e: React.KeyboardEvent) {
     if (!open) return;
-    const child = submenu.current?.contains(e.target as Node);
-    const rows = parents();
-    const index = rows.indexOf(e.target as HTMLButtonElement);
     if (e.nativeEvent.isComposing) return;
+    const child = submenu.current?.contains(e.target as Node) ? submenu.current : null;
+    const rows = parents();
+    const group = e.target instanceof HTMLButtonElement ? groupOf(e.target) : null;
     const editing = e.target instanceof HTMLInputElement;
     if (e.key === "Escape" || (child && e.key === "ArrowRight" && !editing)) {
       if (active !== null) {
-        rows[active].focus();
+        (rows.find((row) => groupOf(row) === active) ?? trigger.current)?.focus();
         show(null);
       } else {
         close();
         trigger.current?.focus();
       }
-    } else if (e.key === "ArrowLeft" && index >= 0) {
-      enter(index);
+    } else if (e.key === "ArrowLeft" && group) {
+      enter(group);
     } else if (
       ["ArrowUp", "ArrowDown"].includes(e.key) &&
       !editing
     ) {
       const items = child
-        ? Array.from(submenu.current!.querySelectorAll("button"))
+        ? Array.from(child.querySelectorAll("button"))
         : rows;
       const current = items.indexOf(e.target as HTMLButtonElement);
       const next =
@@ -139,12 +161,10 @@ export function SettingsMenu({
     e.preventDefault();
     e.stopPropagation();
   }
-  function save(input: HTMLInputElement) {
+  function save(input: HTMLInputElement, editing = false) {
     const seconds = input.valueAsNumber;
-    if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 3600) {
-      onThreshold(seconds);
-      localStorage.setItem("ab.avatarLongSeconds", String(seconds));
-    } else input.value = String(threshold);
+    if (input.validity.valid && Number.isInteger(seconds)) onThreshold(seconds);
+    else if (!editing) input.value = String(threshold);
   }
 
   return (
@@ -175,42 +195,34 @@ export function SettingsMenu({
             if (!submenu.current?.contains(document.activeElement)) delay(null);
           }}
         >
-          {groups.map(({ name, icon }, i) => (
+          {groups.map((group, i) => (
             <button
-              key={name}
+              key={group.id}
               data-group={i}
-              aria-expanded={active === i}
-              onClick={(e) => (e.detail ? show(i) : enter(i))}
+              aria-expanded={active === group}
+              onClick={(e) => (e.detail ? show(group) : enter(group))}
             >
               <Icon name="left" />
-              {name}
-              <Icon name={icon} />
+              {group.name}
+              <Icon name={group.icon} />
             </button>
           ))}
           {active !== null && (
             <div
               className="submenu"
-              key={active}
+              key={active.id}
               ref={submenu}
               role="group"
-              aria-label={groups[active].name}
+              aria-label={active.name}
             >
-              {active === 0 ? (
+              {active.id === "display" ? (
                 <label>
                   思考较久阈值（秒）
                   <input
                     type="number"
-                    min={1}
-                    max={3600}
-                    step={1}
+                    {...thresholdRange}
                     defaultValue={threshold}
-                    onChange={(e) => {
-                      if (
-                        e.currentTarget.value &&
-                        e.currentTarget.validity.valid
-                      )
-                        save(e.currentTarget);
-                    }}
+                    onChange={(e) => save(e.currentTarget, true)}
                     onBlur={(e) => save(e.currentTarget)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
@@ -228,7 +240,7 @@ export function SettingsMenu({
                     key={command}
                     onClick={() => {
                       close();
-                      window.bridge.window(command);
+                      onWindow(command);
                     }}
                   >
                     <Icon name={icon} />

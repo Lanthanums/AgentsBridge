@@ -1,3 +1,8 @@
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.yml text eol=lf
+*.ps1 text eol=lf
+tsconfig*.json text eol=lf
 *.mjs text eol=lf
 *.cjs text eol=lf
 *.ts text eol=lf
@@ -5,6 +10,23 @@
 src/ui/*.css text eol=lf
 src/ui/*.html text eol=lf
 native/jobhost.cs text eol=lf
+tests/fixtures/*.cs text eol=lf
 # Preserve the installed window helper's content-addressed source identity.
 native/window-input.cs text eol=crlf
-fixtures/* text eol=lf
+
+# These bytes feed build stamps or are copied directly into the application.
+package.json text eol=lf
+package-lock.json text eol=lf
+src/bridge/*.json text eol=lf
+src/ui/*.txt text eol=lf
+assets/**/*.svg text eol=lf
+assets/**/*.json text eol=lf
+README.md text eol=lf
+README.en.md text eol=lf
+docs/**/*.md text eol=lf
+docs/**/*.json text eol=lf
+
+# Replay v2 records contain byte digests of their bundled attachments.
+fixtures/ui-replay.jsonl text eol=lf
+fixtures/handoff.json text eol=lf
+fixtures/审查说明.md text eol=lf

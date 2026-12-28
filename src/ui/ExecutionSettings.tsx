@@ -1,43 +1,11 @@
-import React, { useMemo, useState } from "react";
+import type { ExecutionSelection } from "../bridge/agents.mjs";
+import { useMemo, useState } from "react";
+import { useRendererReads } from "./use-renderer-reads";
 import { Icon } from "./Icon";
-import { findCursorModel, isCursorNativeVariant } from "../bridge/cursor-models.mjs";
-import { desktopRequests } from "../desktop/request-contract.mjs";
-import { names } from "./model.mjs";
+import { executionChoices } from "./execution-choices.ts";
+import { desktopErrorMessage } from "../desktop/request-contract.mjs";
+import { agentName } from "./presentation";
 import { useDebouncedRead } from "./use-debounced-read";
-
-export type ExecutionSelection = { model?: string; reasoning_effort?: string };
-type EffortOption = { id: string; label: string };
-type ModelOption = {
-  id: string;
-  label: string;
-  native_id?: string;
-  native_variant_ids?: string[];
-  variants?: Record<string, string>;
-  efforts?: (string | EffortOption)[];
-};
-type ModelCatalog = {
-  models?: ModelOption[];
-  efforts?: (string | EffortOption)[];
-};
-type CatalogQuery = { agent: string; cwd?: string; model?: string; attempt: number };
-
-async function readCatalog(query: CatalogQuery, signal: AbortSignal): Promise<ModelCatalog> {
-  const readId = crypto.randomUUID();
-  const cancel = () => {
-    void window.bridge.request(desktopRequests.cancelModelOptions, { read_id: readId }).catch(() => {});
-  };
-  signal.addEventListener("abort", cancel, { once: true });
-  try {
-    return await window.bridge.request(desktopRequests.modelOptions, {
-      read_id: readId,
-      to: query.agent,
-      cwd: query.cwd,
-      model: query.model,
-    });
-  } finally {
-    signal.removeEventListener("abort", cancel);
-  }
-}
 
 function AgentOptions({ agent, cwd, value, onChange, inherit }: {
   agent: string;
@@ -46,6 +14,7 @@ function AgentOptions({ agent, cwd, value, onChange, inherit }: {
   onChange: (value: ExecutionSelection) => void;
   inherit: boolean;
 }) {
+  const { readCatalog } = useRendererReads();
   const selectedModel = value.model || "";
   const selectedEffort = value.reasoning_effort || "";
   const [attempt, setAttempt] = useState(0);
@@ -54,51 +23,34 @@ function AgentOptions({ agent, cwd, value, onChange, inherit }: {
   }), [agent, cwd, selectedModel, attempt]);
   const { current: reply, latest: catalog } = useDebouncedRead(query, 500, readCatalog);
   const current = reply?.status === "ready";
-  // The last successful model list stays navigable while a selection gets its own effort choices.
-  const models = catalog?.models ?? [];
-  const listedModel = models.find((option) => option.id === selectedModel);
-  const exactModel = agent === "cursor" ? findCursorModel(models, selectedModel) : undefined;
-  const model = listedModel ?? exactModel;
-  const exactVariant = isCursorNativeVariant(exactModel, selectedModel);
-  const needsEffort = agent === "cursor" && Boolean(selectedModel) &&
-    !exactModel?.native_id && !exactVariant;
-  const efforts = (current ? model?.efforts ?? reply.value.efforts ?? [] : []).map((e) =>
-    typeof e === "string" ? { id: e, label: e } : e,
-  );
+  const options = executionChoices({ agent, value, catalog, ready: current, inherit });
   return (
     <div className="execution-agent">
-      <strong>{names[agent]}</strong>
+      <strong>{agentName(agent)}</strong>
       <label>
         模型
         <select
-          aria-label={`${names[agent]} 模型`}
-          value={value.model || ""}
+          aria-label={`${agentName(agent)} 模型`}
+          value={selectedModel}
           onChange={(e) =>
             onChange(e.target.value ? { model: e.target.value } : {})
           }
         >
           <option value="">{inherit ? "沿用本轮配置" : "CLI 默认"}</option>
-          {models.map((m) => (
+          {options.models.map((m) => (
             <option key={m.id} value={m.id}>
               {m.label}
             </option>
           ))}
-          {value.model && !listedModel && (
-            <option value={value.model}>{value.model}</option>
-          )}
         </select>
       </label>
       <label>
         思考强度
         <select
-          aria-label={`${names[agent]} 思考强度`}
+          aria-label={`${agentName(agent)} 思考强度`}
           value={selectedEffort}
-          disabled={
-            !current ||
-            (!efforts.length && !value.reasoning_effort) ||
-            (agent === "cursor" && !value.model)
-          }
-          required={needsEffort}
+          disabled={options.effortDisabled}
+          required={options.effortRequired}
           onChange={(e) =>
             onChange({
               ...(selectedModel && { model: selectedModel }),
@@ -106,23 +58,17 @@ function AgentOptions({ agent, cwd, value, onChange, inherit }: {
             })
           }
         >
-          <option value="">
-            {exactVariant ? "使用所选型号的强度" : needsEffort
-              ? "选择强度" : inherit ? "沿用本轮强度" : "CLI 默认"}
-          </option>
-          {efforts.map((e) => (
-            <option key={e.id} value={e.id}>
-              {e.label}
+          <option value="">{options.effortPrompt}</option>
+          {options.efforts.map(({ id, label, disabled }) => (
+            <option key={id} value={id} disabled={disabled}>
+              {label}
             </option>
           ))}
-          {selectedEffort && !efforts.some((effort) => effort.id === selectedEffort) && (
-            <option value={selectedEffort} disabled>{selectedEffort}</option>
-          )}
         </select>
       </label>
       {reply?.status === "failed" ? (
         <small role="status">
-          <span className="copyable">选项读取失败：{reply.error instanceof Error ? reply.error.message : String(reply.error)}</span>。可保留 CLI 默认。
+          <span className="copyable">选项读取失败：{desktopErrorMessage(reply.error)}</span>。可保留 CLI 默认。
           <button type="button" onClick={() => setAttempt((previous) => previous + 1)}>
             重试读取
           </button>

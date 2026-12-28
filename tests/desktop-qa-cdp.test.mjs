@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import childProcess from "node:child_process";
+import { promisify } from "node:util";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { chromium } from "playwright";
+import { replaceBuiltin, restoreBuiltins } from "./fixtures/builtin-mocks.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
+import { desktopRendererLog } from "../scripts/desktop-qa-report.mjs";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import {
   desktopDebugEndpoint,
   desktopVersionsFromCdp,
   readDesktopDebugEndpoint,
-  readDesktopDebugOwner,
-  verifyDesktopDebugOwner,
+  waitForDesktopCollaboration,
 } from "../scripts/desktop-qa-cdp.mjs";
 
 async function listen(t, handle, port = 0) {
@@ -21,25 +29,42 @@ async function listen(t, handle, port = 0) {
   return server.address().port;
 }
 
-for (const port of [0, 10080]) {
-  test(`desktop CDP discovery reads the browser URL on ${port || "an assigned port"}`, {
+for (const [kind, ports] of [
+  ["an assigned port", [0]],
+  ["a Fetch-restricted port", [10080, 6669, 6000]],
+]) {
+  test(`desktop CDP discovery reads the browser URL on ${kind}`, {
     skip: process.platform !== "win32",
   }, async (t) => {
-    let endpoint;
-    try {
-      const assigned = await listen(t, (request, response) => {
-        assert.equal(request.url, "/json/version");
-        response.setHeader("Content-Type", "application/json");
-        response.end(JSON.stringify({ webSocketDebuggerUrl: endpoint }));
-      }, port);
+    const unavailable = [];
+    for (const port of ports) {
+      let endpoint;
+      let assigned;
+      try {
+        assigned = await listen(t, (request, response) => {
+          assert.equal(request.url, "/json/version");
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ webSocketDebuggerUrl: endpoint }));
+        }, port);
+      } catch (error) {
+        if (!port || !["EADDRINUSE", "EACCES"].includes(error.code)) throw error;
+        unavailable.push(`${port} (${error.code})`);
+        continue;
+      }
       endpoint = `ws://127.0.0.1:${assigned}/devtools/browser/ab`;
-    } catch (error) {
-      if (!port || !["EADDRINUSE", "EACCES"].includes(error.code)) throw error;
-      t.skip(`Fixture port ${port} is unavailable: ${error.code}`);
+      if (port) {
+        // Verify the fixture exercises the behavior that rules out Fetch for CDP.
+        await assert.rejects(
+          fetch(`http://127.0.0.1:${assigned}/json/version`),
+          (error) => error.cause?.message === "bad port",
+        );
+      }
+      const observed = {};
+      assert.equal(await readDesktopDebugEndpoint(process.pid, { observed }), endpoint);
+      assert.equal(observed.browser_pid, process.pid);
       return;
     }
-    assert.equal(await readDesktopDebugEndpoint(process.pid), endpoint);
-    assert.equal(await readDesktopDebugOwner(endpoint), process.pid);
+    t.skip(`Fixture ports unavailable: ${unavailable.join(", ")}`);
   });
 }
 
@@ -77,7 +102,7 @@ test("desktop CDP discovery aborts after receiving a partial response", {
   });
   const reason = new Error("fixture cancelled during response");
   const signal = AbortSignal.any([controller.signal, t.signal]);
-  const reading = readDesktopDebugEndpoint(process.pid, signal);
+  const reading = readDesktopDebugEndpoint(process.pid, { signal });
   const outcome = assert.rejects(reading, (error) => error === reason);
 
   await Promise.race([partial.promise, outcome]);
@@ -103,22 +128,12 @@ test("desktop CDP discovery accepts only the browser endpoint on the observed lo
 
 test("desktop CDP discovery preserves cancellation before any network lookup", async () => {
   const reason = new Error("fixture deadline");
-  await assert.rejects(readDesktopDebugEndpoint(process.pid, AbortSignal.abort(reason)), (error) => error === reason);
+  await assert.rejects(readDesktopDebugEndpoint(process.pid, { signal: AbortSignal.abort(reason) }), (error) => error === reason);
 });
 
-test("desktop CDP requires the browser PID to match the process created by the fixture", () => {
-  const pid = 1234;
-  const observed = {};
-  verifyDesktopDebugOwner(pid, pid, observed);
-  assert.equal(observed.browser_pid, pid);
-  assert.throws(
-    () => verifyDesktopDebugOwner(pid, undefined, {}),
-    /Invalid desktop fixture PID/,
-  );
-  assert.throws(
-    () => verifyDesktopDebugOwner(pid, pid + 1, {}),
-    /not launched by this desktop fixture/,
-  );
+test("desktop CDP refuses a missing or invalid fixture PID before discovery", async () => {
+  for (const pid of [undefined, 0, -1, "123", 1.5, Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(readDesktopDebugEndpoint(pid), /Invalid desktop fixture PID/);
 });
 
 test("desktop CDP identifies both the application and Electron runtime versions", () => {
@@ -130,4 +145,186 @@ test("desktop CDP identifies both the application and Electron runtime versions"
     () => desktopVersionsFromCdp("Mozilla/5.0 Chrome/148.0.0.0 Safari/537.36"),
     /did not identify an Electron app/,
   );
+});
+
+test("desktop attachment waits for the expected collaboration and serializes snapshot checks", async () => {
+  const ids = [undefined, "previous", "active"];
+  let pending = false;
+  const page = {
+    async evaluate() {
+      assert.equal(pending, false);
+      pending = true;
+      await Promise.resolve();
+      pending = false;
+      return ids.shift();
+    },
+  };
+  await waitForDesktopCollaboration(page, "active");
+  assert.deepEqual(ids, []);
+});
+
+test("a stalled or disconnected renderer cannot confirm desktop attachment", async () => {
+  const control = new AbortController();
+  const reason = new Error("fixture deadline");
+  const read = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let count = 0;
+  const page = { evaluate() { count++; started.resolve(); return read.promise; } };
+  const pending = waitForDesktopCollaboration(page, "active", control.signal);
+  await started.promise;
+  control.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  read.resolve("previous");
+  await assert.rejects(waitForDesktopCollaboration(page, "active", control.signal), (error) => error === reason);
+  assert.equal(count, 1);
+  const closed = new Error("renderer closed");
+  await assert.rejects(waitForDesktopCollaboration({ evaluate: async () => { throw closed; } }, "active"),
+    (error) => error === closed);
+});
+
+async function withLookup(t, name, lookup) {
+  // Capture a fake PowerShell query only in this fresh module instance.
+  try {
+    replaceBuiltin(t, childProcess, "execFile", Object.assign(
+      () => assert.fail("unexpected direct launch"), { [promisify.custom]: lookup },
+    ));
+    return await (name === "session"
+      ? import("../scripts/desktop-qa-cdp.mjs?session")
+      : import("../scripts/desktop-qa-cdp.mjs?discovery"));
+  } finally {
+    restoreBuiltins(t);
+  }
+}
+
+test("CDP checks both system lookups, including cancellation and changed ownership", async (t) => {
+  let requests = 0;
+  let response;
+  const port = await listen(t, (_request, reply) => {
+    requests++;
+    reply.end(JSON.stringify(response));
+  });
+  const endpoint = `ws://127.0.0.1:${port}/devtools/browser/ab`;
+  response = { webSocketDebuggerUrl: endpoint };
+  const listener = { LocalPort: port, OwningProcess: process.pid };
+  let rows;
+  const lookup = async (_program, args, { signal }) => {
+    const next = rows.shift();
+    assert.ok(next, "Unexpected extra system lookup");
+    assert.match(args.at(-1), new RegExp(next.filter));
+    return { stdout: next.read ? next.read(signal) : JSON.stringify(next.value) };
+  };
+  const { readDesktopDebugEndpoint: discover } = await withLookup(t, "discovery", lookup);
+  const pid = { filter: "OwningProcess = " + process.pid, value: listener };
+  const owner = { filter: "LocalPort = " + port, value: [listener] };
+  const observed = {};
+  rows = [pid, owner];
+  assert.equal(await discover(process.pid, { observed }), endpoint);
+  assert.equal(observed.browser_pid, process.pid);
+  assert.equal(requests, 1);
+  assert.equal(rows.length, 0);
+
+  for (const value of [null, 7, {}, [listener, listener], { ...listener, LocalPort: 65536 },
+    { ...listener, OwningProcess: process.pid + 1 }, { ...listener, LocalPort: String(port) }]) {
+    rows = [{ ...pid, value }];
+    await assert.rejects(discover(process.pid), /listener|port/);
+  }
+  assert.equal(requests, 1, "inconsistent process rows must fail before HTTP");
+  for (const value of [[], {}, [listener, listener], { ...listener, LocalPort: port + 1 }]) {
+    rows = [pid, { ...owner, value }];
+    await assert.rejects(discover(process.pid), /listener|port/);
+  }
+  rows = [pid, { ...owner, value: { ...listener, OwningProcess: process.pid + 1 } }];
+  await assert.rejects(discover(process.pid, { observed }), /not launched by this desktop fixture/);
+  assert.equal(observed.browser_pid, process.pid + 1);
+
+  for (const query of [pid, owner]) {
+    const controller = new AbortController();
+    const reason = new Error("cancel lookup");
+    const read = (signal) => {
+      assert.equal(signal, controller.signal);
+      controller.abort(reason);
+      throw new Error("PowerShell aborted");
+    };
+    rows = [...(query === owner ? [pid] : []), { ...query, read }];
+    await assert.rejects(discover(process.pid, { signal: controller.signal }), (error) => error === reason);
+  }
+  for (response of [null, [], {}, { webSocketDebuggerUrl: 1 }]) {
+    rows = [pid];
+    await assert.rejects(discover(process.pid), /Invalid DevTools endpoint/);
+  }
+});
+
+test("a CDP session binds one verified page and detaches both close waits on every outcome", async (t) => {
+  const root = fixtureDirectory("ab-cdp-target-");
+  const document = join(root, "dist", "ui", "index.html");
+  mkdirSync(join(root, "dist", "ui"), { recursive: true });
+  writeFileSync(document, "");
+  const target = { appPath: root, appVersion: "4.1.0", expectedElectron: "42.11.18", executablePath: realpathSync(process.execPath) };
+  const port = await listen(t, (_request, response) => response.end(JSON.stringify({
+    webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/ab`,
+  })));
+  const { desktopDebugSession } = await withLookup(t, "session", async () => ({
+    stdout: JSON.stringify({ LocalPort: port, OwningProcess: process.pid }),
+  }));
+  const renderer = desktopRendererLog();
+  const session = desktopDebugSession(target, renderer);
+  let browser, cancel;
+  t.mock.method(chromium, "connectOverCDP", async () => {
+    if (cancel) await session.disconnect();
+    return browser;
+  });
+  let previous;
+  for (const stage of ["click", "sync", "context", "page", "cancel", "exit first", "disconnect first"]) {
+    cancel = stage === "cancel";
+    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, pid: process.pid, spawnfile: process.execPath });
+    const observed = { collaboration_id: "active" };
+    let closed = 0, detached = 0;
+    const page = Object.assign(new EventEmitter(), {
+      setDefaultTimeout() {},
+      pageErrors: () => [],
+      evaluate: async () => "active",
+      url: () => stage === "page" ? "about:wrong" : pathToFileURL(document).href,
+      getByLabel() {
+        if (stage === "sync") throw new Error("sync");
+        return { async click() {
+          if (stage === "click") throw new Error("click");
+          if (stage === "exit first") child.emit("exit", 0);
+          browser.emit("disconnected", browser);
+          if (stage === "disconnect first") child.emit("exit", 0);
+        } };
+      },
+    });
+    browser = Object.assign(new EventEmitter(), {
+      async newBrowserCDPSession() {
+        return {
+          send: async () => ({ userAgent: "Mozilla AgentsBridge/4.1.0 Chrome/148 Electron/42.11.18" }),
+          detach: async () => { detached++; },
+        };
+      },
+      contexts: () => stage === "context" ? [] : [{ pages: () => [page] }],
+      close() { closed++; },
+    });
+    const run = session.attach({ child, observed });
+    if (stage === "exit first") await assert.rejects(session.attach({ child, observed }), /already attached/);
+    if (cancel) await assert.rejects(run, /attachment cancelled/);
+    else if (stage === "context" || stage === "page") {
+      await assert.rejects(run, stage === "context" ? /no context/ : /non-file/);
+    } else {
+      assert.equal(await run, page);
+      assert.equal(observed.browser_pid, child.pid);
+      await assert.rejects(session.attach({ child, observed }), /already attached/);
+      await assert.rejects(session.close(previous ?? {}), /not attached/);
+      if (stage === "click" || stage === "sync") await assert.rejects(session.close(page), { message: stage });
+      else await session.close(page);
+      previous = page;
+    }
+    assert.equal(detached, Number(!cancel));
+    assert.equal(browser.listenerCount("disconnected"), 0);
+    assert.equal(browser.listenerCount("error"), 0);
+    assert.equal(child.listenerCount("exit"), 0);
+    assert.equal(child.listenerCount("error"), 0);
+    await session.disconnect();
+    await session.disconnect();
+    assert.equal(closed, Number(!stage.endsWith("first")));
+  }
 });

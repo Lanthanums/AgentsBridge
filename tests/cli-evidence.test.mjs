@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import fs, { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import fs, { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { mockBuiltin, restoreBuiltins } from "./fixtures/builtin-mocks.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
 import {
   beginCliProbe,
   cliFingerprint,
@@ -15,7 +15,7 @@ import {
 const packageContent = '{"version":"1.0.0"}';
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "ab-cli-evidence-"));
+  const root = fixtureDirectory("ab-cli-evidence-");
   const dir = join(root, "cli");
   const entry = join(dir, "index.mjs");
   const pkg = join(dir, "package.json");
@@ -29,14 +29,9 @@ function fixture() {
 
 function onOpen(t, target, before) {
   const open = fs.openSync;
-  t.mock.method(fs, "openSync", (file, ...args) => {
+  mockBuiltin(t, fs, "openSync", (file, ...args) => {
     const replacement = file === target ? before() : undefined;
     return open(replacement ?? file, ...args);
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
   });
 }
 
@@ -59,6 +54,30 @@ test("verification requires a current fingerprint of the entry and enclosing man
   assert.equal(verifiedCapabilities(root, "codex", spec), null);
   writeFileSync(report, "malformed JSON");
   assert.throws(() => verifiedCapabilities(root, "codex", spec), SyntaxError);
+});
+
+test("refreshing an entry fingerprint preserves its original eviction order", (t) => {
+  const { entry, spec } = fixture();
+  writeFileSync(entry, "old");
+  let reads = 0;
+  onOpen(t, entry, () => { reads++; });
+  const insert = (index) => {
+    const other = entry + index;
+    writeFileSync(other, "fixture");
+    assert.ok(cliFingerprint({ command: other }));
+  };
+  const first = cliFingerprint(spec);
+  for (let i = 1; i < 32; i++) insert(i);
+  assert.equal(cliFingerprint(spec), first);
+  assert.equal(reads, 1);
+  writeFileSync(entry, "changed");
+  const updated = cliFingerprint(spec);
+  assert.notEqual(updated, first);
+  assert.equal(cliFingerprint(spec), updated);
+  assert.equal(reads, 2);
+  insert(32);
+  assert.equal(cliFingerprint(spec), updated);
+  assert.equal(reads, 3);
 });
 
 test("a missing CLI cannot match evidence with a null fingerprint", () => {
@@ -151,8 +170,54 @@ test("CLI access errors retain their original diagnostics", (t) => {
   );
 });
 
+test("a close failure cannot hide a CLI read error or turn it into absence", (t) => {
+  const { entry, spec } = fixture();
+  writeFileSync(entry, "entry");
+  const failure = Object.assign(new Error("read failed"), { code: "EIO" });
+  const close = fs.closeSync;
+  mockBuiltin(t, fs, "readSync", () => { throw failure; }, { times: 1 });
+  mockBuiltin(t, fs, "closeSync", fd => {
+    close(fd);
+    throw Object.assign(new Error("close failed"), { code: "ENOENT" });
+  }, { times: 1 });
+  assert.throws(() => cliFingerprint(spec), error => error === failure);
+  restoreBuiltins(t);
+  assert.ok(cliFingerprint(spec));
+});
+
+test("a short CLI read followed by early EOF cannot populate the fingerprint cache", (t) => {
+  const { entry, spec } = fixture();
+  writeFileSync(entry, "entry");
+  const read = fs.readSync;
+  let calls = 0;
+  mockBuiltin(t, fs, "readSync", (fd, buffer, offset, length, position) => {
+    calls++;
+    if (calls === 2) return 0;
+    return read(fd, buffer, offset, Math.min(length, 2), position);
+  });
+  assert.equal(cliFingerprint(spec), null);
+  assert.equal(cliFingerprint(spec), createHash("sha256").update("entry").update(packageContent).digest("hex"));
+});
+
+test("a fingerprint rejects growth without following the appended bytes", (t) => {
+  const { entry, spec } = fixture();
+  writeFileSync(entry, "entry");
+  const read = fs.readSync;
+  let bytes = 0;
+  mockBuiltin(t, fs, "readSync", (...args) => {
+    if (!bytes) fs.appendFileSync(entry, "extension");
+    const count = read(...args);
+    bytes += count;
+    return count;
+  });
+  assert.equal(cliFingerprint(spec), null);
+  assert.equal(bytes, 5);
+});
+
 test("binding a probe keeps the original fingerprint only across a stable CLI", () => {
   const { entry, spec } = fixture();
+  assert.throws(() => beginCliProbe("codex", spec), /CLI_NOT_INSTALLED: codex/);
+  spec.available = "false";
   assert.throws(() => beginCliProbe("codex", spec), /CLI_NOT_INSTALLED: codex/);
   spec.available = true;
   assert.throws(
@@ -165,4 +230,15 @@ test("binding a probe keeps the original fingerprint only across a stable CLI", 
   assert.equal(confirm(), cliFingerprint(spec));
   writeFileSync(entry, "another cli installed during the probe");
   assert.throws(confirm, /CLI_CHANGED_DURING_PROBE: codex/);
+});
+
+test("only literal verified evidence with the active fingerprint can authorize a CLI", () => {
+  const { root, entry, spec, report } = fixture();
+  writeFileSync(entry, "trusted fixture");
+  const fingerprint = cliFingerprint(spec);
+  for (const verified of [false, "false", 1, "true", [], {}, null, undefined, true]) {
+    const item = { verified, fingerprint };
+    writeFileSync(report, JSON.stringify({ agents: { codex: item } }));
+    assert.deepEqual(verifiedCapabilities(root, "codex", spec), verified === true ? item : null);
+  }
 });

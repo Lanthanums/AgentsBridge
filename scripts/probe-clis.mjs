@@ -1,233 +1,135 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { cliKinds, projectRoot } from "../src/bridge/discover.mjs";
+import { verificationOptions } from "./verification-options.mjs";
+import { isDirectRun } from "../src/bridge/entrypoint.mjs";
+import { createVerificationWriter, saveProbeEvidence, verificationError, withProbeOutput } from "./verification-run.mjs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { discover } from "../src/bridge/discover.mjs";
-import { launch, killTree } from "../src/bridge/process.mjs";
-import { cliProbeOutput as dir, cliProbeWorkspace as cwd } from "./cli-probe-paths.mjs";
-mkdirSync(dir, { recursive: true });
-mkdirSync(cwd, { recursive: true });
-const specs = discover({ cwd });
-writeFileSync(join(dir, "discovery.json"), JSON.stringify(specs, null, 2));
-const selected =
-  process.argv
-    .find((a) => a.startsWith("--agents="))
-    ?.split("=")[1]
-    .split(",") || Object.keys(specs);
-const live = process.argv.includes("--live");
+import { observeSafely, withSyncCleanup } from "../src/bridge/system-errors.mjs";
+import { oneShotReply, runOneShot } from "./cli-probe-process.mjs";
+import { oneShotArgs, oneShotUnavailable } from "./cli-probe-arguments.mjs";
+import {
+  cliProbeOutput as dir, createProbeDiscovery, probeEventName,
+  withProbeRecord,
+} from "./cli-probe-run.mjs";
 
-function writeRunReport(failure) {
-  writeFileSync(
-    join(dir, "probe-run.json"),
-    JSON.stringify({ at: new Date().toISOString(), live, selected, failure }, null, 2),
-  );
-}
+/**
+ * @typedef {import("./cli-probe-run.mjs").ProbeKind} ProbeKind
+ * @typedef {Exclude<import("./cli-probe-run.mjs").ProbeLabel, "adapter" | "protocol">} Label
+ */
 
-async function run(kind, label, args, timeout = 45000) {
-  const started = performance.now();
-  const events = [],
-    stderr = [];
-  let error, code, cleanupFailure;
-  const child = launch(specs[kind], args, {
-    cwd,
-    onLine: (l) => {
+/**
+ * @param {import("./verification-run.mjs").VerificationWriter} writer
+ * @param {import("./verification-options.mjs").Selection<ProbeKind>} options
+ */
+async function probeClis(writer, { selected, live }) {
+  /** @param {{kind?: ProbeKind, label?: Label, error?: string, cleanup_error?: string}} [failure] */
+  function writeRunReport(failure) {
+    return writer.publish({ at: new Date().toISOString(), live, selected, failure });
+  }
+
+  /**
+   * @param {ProbeKind} kind @param {import("../src/bridge/discover.mjs").LaunchSpec} spec
+   * @param {Label} label @param {readonly string[]} args
+   */
+  async function run(kind, spec, label, args, timeout = 45000) {
+    assertCurrent();
+    return withProbeRecord(kind, label, async (record) => {
+      // Opening the individual record also touches disk. Recheck the run
+      // before starting the next CLI, which may spend a live request.
+      assertCurrent();
+      let attempt;
       try {
-        events.push({
-          at_ms: Math.round(performance.now() - started),
-          event: JSON.parse(l),
-        });
-      } catch {
-        events.push({
-          at_ms: Math.round(performance.now() - started),
-          text: l,
-        });
+        attempt = await runOneShot(spec, args, { cwd, timeout });
+      } catch (failure) {
+        const result = { kind, label, error: verificationError(failure) };
+        // Either copy may still be writable. Neither can replace the launch failure.
+        observeSafely(() => record.finish({ ...result, args }));
+        observeSafely(() => writeRunReport(result));
+        throw failure;
       }
-    },
-    onErrorLine: (l) => stderr.push(l),
-  });
-  let timer, onClose, onError;
-  const completed = new Promise((resolve, reject) => {
-    onClose = resolve;
-    onError = reject;
-    child.once("close", onClose);
-    child.on("error", onError);
-    child.stdin.on("error", onError);
-    timer = setTimeout(() => reject(new Error("PROBE_TIMEOUT")), timeout);
-    child.stdin.end(); // exec reads piped stdin in addition to its prompt; EOF is mandatory.
-  });
-  try {
-    code = await completed;
-  } catch (failure) {
-    error = failure.message;
-    try {
-      await killTree(child);
-    } catch (failure) {
-      cleanupFailure = failure;
+      const { code, error, cleanupFailure, duration_ms, events, stderr } = attempt;
+      const cleanup_error = cleanupFailure?.message;
+      const status = { kind, label, code, error, cleanup_error, duration_ms };
+      const result = { ...status, args, events, stderr };
+      const frames = events.filter(({ event }) => event).map(({ event }) => event);
+      // A failed teardown ends the run even when its individual record
+      // could not be published. Try the aggregate without masking that fault.
+      withSyncCleanup(() => {
+        record.finish(result, frames);
+        const types = new Set(frames.map(probeEventName).filter(Boolean));
+        console.log(JSON.stringify({ ...status, types: [...types] }));
+      }, () => {
+        if (cleanupFailure)
+          saveProbeEvidence(() => writeRunReport({ kind, label, error, cleanup_error }), error, cleanup_error);
+      });
+      if (cleanupFailure) throw cleanupFailure;
+      return result;
+    });
+  }
+
+  const discover = createProbeDiscovery();
+  const { specs, cwd, assertCurrent } = discover(writeRunReport({ error: "PROBE_INCOMPLETE" }));
+  createVerificationWriter(join(dir, "discovery.json"), assertCurrent).publish(specs);
+  for (const kind of selected) {
+    const check = createVerificationWriter(join(dir, kind + "-resume-check.json"), assertCurrent);
+    const reason = oneShotUnavailable(kind);
+    if (live) check.publish({
+      match: false, contextPreserved: false, ...(reason && { status: "unavailable", reason }),
+    }, { compact: true });
+    const spec = specs[kind];
+    if (!spec.available) {
+      console.log(JSON.stringify({ kind, status: "not_installed" }));
+      continue;
     }
-    if (child.pid && (child.exitCode !== null || child.signalCode)) code = child.exitCode;
-    child.stdin.destroy();
-    child.stdout.destroy();
-    child.stderr.destroy();
-  } finally {
-    clearTimeout(timer);
-    child.off("close", onClose);
-    child.off("error", onError);
-    child.stdin.off("error", onError);
-  }
-  const cleanup_error = cleanupFailure?.message;
-  const result = {
-    kind,
-    label,
-    args,
-    code,
-    error,
-    cleanup_error,
-    duration_ms: Math.round(performance.now() - started),
-    events,
-    stderr,
-  };
-  writeFileSync(
-    join(dir, `${kind}-${label}.json`),
-    JSON.stringify(result, null, 2),
-  );
-  writeFileSync(
-    join(dir, `${kind}-${label}.jsonl`),
-    events
-      .filter((e) => e.event)
-      .map((e) => JSON.stringify(e.event))
-      .join("\n") + "\n",
-  );
-  console.log(
-    JSON.stringify({
-      kind,
-      label,
-      code,
-      error,
-      cleanup_error,
-      duration_ms: result.duration_ms,
-      types: [
-        ...new Set(
-          events
-            .map((e) => e.event?.type || e.event?.method || e.event?.role)
-            .filter(Boolean),
+    await run(kind, spec, "version", ["--version"], 15000);
+    await run(
+      kind, spec, "help",
+      kind === "dsh" ? ["headless", "--help"] : ["--help"],
+      20000,
+    );
+    if (!live) continue;
+    if (reason) {
+      console.log(JSON.stringify({ kind, status: "unavailable", reason }));
+      continue;
+    }
+    const prompt =
+      "This is a bounded CLI capability probe. Do not delegate or use MCP. Remember code MESH_7319. Reply with exactly MESH_7319.";
+    const first = await run(kind, spec, "fresh", oneShotArgs(kind, prompt), 120000);
+    // Claude's diagnostic print profile has no configured session argument.
+    // Repeating it would spend two fresh requests and measure no resume.
+    if (kind === "claude") {
+      console.log(JSON.stringify({ kind, status: "resume_unsupported" }));
+      continue;
+    }
+    const { sessionId: id } = oneShotReply(kind, first);
+    if (id) {
+      const resumed = await run(
+        kind, spec, "resume",
+        oneShotArgs(kind,
+          "Do not delegate. What code did I ask you to remember? Reply only with that code.",
+          { sessionId: id },
         ),
-      ],
-    }),
-  );
-  if (cleanupFailure) {
-    writeRunReport({ kind, label, error, cleanup_error });
-    throw cleanupFailure;
-  }
-  return result;
-}
-function idOf(k, r) {
-  if (r.error || r.code !== 0) return;
-  return r.events
-    .map((x) => x.event)
-    .filter(Boolean)
-    .map((e) =>
-      k === "codex" ? e.thread_id : k === "dsh" ? e.sessionId : e.session_id,
-    )
-    .find(Boolean);
-}
-for (const kind of selected) {
-  if (!specs[kind]?.available) {
-    console.log(JSON.stringify({ kind, status: "not_installed" }));
-    continue;
-  }
-  await run(kind, "version", ["--version"], 15000);
-  await run(
-    kind,
-    "help",
-    kind === "dsh" ? ["headless", "--help"] : ["--help"],
-    20000,
-  );
-  if (!live) continue;
-  const prompt =
-    "This is a bounded CLI capability probe. Do not delegate or use MCP. Remember code MESH_7319. Reply with exactly MESH_7319.";
-  const make = (task, id) =>
-    kind === "codex"
-      ? [
-          "exec",
-          ...(id ? ["resume", id] : []),
-          "--json",
-          "--dangerously-bypass-approvals-and-sandbox",
-          "--skip-git-repo-check",
-          task,
-        ]
-      : kind === "dsh"
-        ? ["headless", "--json", ...(id ? ["--session-id", id] : []), task]
-        : kind === "kimi"
-          ? [
-              ...(id ? ["--session", id] : []),
-              "-p",
-              task,
-              "--output-format",
-              "stream-json",
-            ]
-          : kind === "cursor"
-            ? [
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--stream-partial-output",
-                "--force",
-                "--trust",
-                ...(id ? [`--resume=${id}`] : []),
-                task,
-              ]
-            : kind === "claude"
-              ? [
-                  "-p",
-                  "--output-format",
-                  "stream-json",
-                  "--verbose",
-                  "--include-partial-messages",
-                  "--permission-mode",
-                  "bypassPermissions",
-                  task,
-                ]
-              : [
-                  "-p",
-                  task,
-                  "--output-format",
-                  "stream-json",
-                  "--yolo",
-                  ...(id ? ["-r", id] : []),
-                ];
-  const first = await run(kind, "fresh", make(prompt), 120000);
-  const id = idOf(kind, first);
-  if (id) {
-    const resumed = await run(
-      kind,
-      "resume",
-      make(
-        "Do not delegate. What code did I ask you to remember? Reply only with that code.",
-        id,
-      ),
-      120000,
-    );
-    const returned = idOf(kind, resumed);
-    writeFileSync(
-      join(dir, `${kind}-resume-check.json`),
-      JSON.stringify(
-        {
-          expected: id,
-          returned,
-          match: returned === id,
-          contextPreserved: resumed.events.some((x) =>
-            JSON.stringify(x.event).includes("MESH_7319"),
-          ),
-        },
-        null,
-        2,
-      ),
+        120000,
+      );
+      const { sessionId: returned, text } = oneShotReply(kind, resumed);
+      const match = returned === id;
+      check.publish({
+        expected: id,
+        returned,
+        match,
+        contextPreserved: match && text?.trim() === "MESH_7319",
+      });
+    }
+    await run(
+      kind, spec, "invalid-resume",
+      oneShotArgs(kind, "Reply only BAD_RESUME_PROBE. Do not use tools.", { sessionId: randomUUID() }),
     );
   }
-  await run(
-    kind,
-    "invalid-resume",
-    make("Reply only BAD_RESUME_PROBE. Do not use tools.", randomUUID()),
-    45000,
-  );
+  assertCurrent();
+  writeRunReport();
 }
-writeRunReport();
+
+if (isDirectRun(import.meta)) {
+  const options = verificationOptions({ allowed: cliKinds, allowLive: true });
+  await withProbeOutput(projectRoot, join(dir, "probe-run.json"), writer => probeClis(writer, options));
+}

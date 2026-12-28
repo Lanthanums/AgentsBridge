@@ -1,17 +1,115 @@
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import fs, { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { waitForStep } from "../scripts/verification-step.mjs";
+import { mockBuiltin } from "./fixtures/builtin-mocks.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
+import { fixtureEnvironment } from "./fixtures/environment.mjs";
+import { fakeCliPath } from "./fixtures/fake-cli.mjs";
+import { waitForFixtureExit } from "./fixtures/process-exit.mjs";
+import { processPresence } from "../native/process-tree.mjs";
+import { readPidMarker, waitForPidMarker } from "../scripts/pid-marker.mjs";
 import { callEndpoint } from "../src/bridge/client.mjs";
 import { startDaemon } from "../src/bridge/daemon.mjs";
-import { createModelCatalog } from "../src/bridge/execution-options.mjs";
+import { CatalogGate, createModelCatalog } from "../src/bridge/execution-options.mjs";
+import { readAppManifest } from "../src/bridge/version.mjs";
 import { Rpc } from "../src/bridge/process.mjs";
 
+test("model discovery preserves capacity when a lease is released twice", async () => {
+  const gate = new CatalogGate(2, 1, 1000);
+  const a = await gate.acquire();
+  const b = await gate.acquire();
+  const pending = gate.acquire();
+  await assert.rejects(gate.acquire(), /MODEL_CATALOG_BUSY/);
+  a();
+  const c = await pending;
+  const next = gate.acquire();
+  a();
+  await assert.rejects(gate.acquire(), /MODEL_CATALOG_BUSY/);
+  b();
+  const d = await next;
+  c();
+  d();
+  for (const release of await Promise.all([gate.acquire(), gate.acquire()])) release();
+});
+
+test("canceling a queued discovery preserves admission order and frees only a waiting slot", async () => {
+  const gate = new CatalogGate(1, 2);
+  const release = await gate.acquire();
+  const order = [];
+  const queue = (id) => gate.acquire().then((done) => {
+    order.push(id);
+    return done;
+  });
+  const controller = new AbortController();
+  const rejected = assert.rejects(gate.acquire(controller.signal), { name: "AbortError" });
+  const first = queue("first");
+  controller.abort();
+  await rejected;
+  const next = queue("next");
+  await assert.rejects(gate.acquire(), /MODEL_CATALOG_BUSY/);
+  assert.deepEqual(order, []);
+  release();
+  const finishFirst = await first;
+  assert.deepEqual(order, ["first"]);
+  finishFirst();
+  (await next)();
+  assert.deepEqual(order, ["first", "next"]);
+});
+
+test("a timed-out model reader gives up its place without admitting another probe", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = new CatalogGate(1, 1, 10);
+  const release = await gate.acquire();
+  const queued = assert.rejects(gate.acquire(), /MODEL_CATALOG_QUEUE_TIMEOUT/);
+  t.mock.timers.tick(9);
+  const beforeDeadline = assert.rejects(gate.acquire(), /MODEL_CATALOG_BUSY/);
+  t.mock.timers.tick(1);
+  const next = gate.acquire();
+  const fullAgain = assert.rejects(gate.acquire(), /MODEL_CATALOG_BUSY/);
+  // Release first so even an early or late timeout settles the competing reads.
+  release();
+  const [finish] = await Promise.all([next, queued, beforeDeadline, fullAgain]);
+  finish();
+});
+
+test("closing model discovery rejects queued admission and releases its timers", async () => {
+  const gate = new CatalogGate(1);
+  const release = await gate.acquire();
+  const queued = gate.acquire();
+  const reason = new Error("fixture shutdown");
+  gate.close(reason);
+  await assert.rejects(queued, (error) => error === reason);
+  release();
+  await assert.rejects(gate.acquire(), (error) => error === reason);
+});
+
+test("catalog admission is terminal even if closed without an explicit error", async () => {
+  const gate = new CatalogGate(1);
+  const release = await gate.acquire();
+  const waiting = gate.acquire();
+  gate.close();
+  await assert.rejects(waiting, /MODEL_CATALOG_CLOSED/);
+  gate.close(new Error("later reason"));
+  release();
+  await assert.rejects(gate.acquire(), /MODEL_CATALOG_CLOSED/);
+});
+
+function launchRecords(log) {
+  if (!existsSync(log)) return [];
+  // Opening the file and appending the final newline are independently observable.
+  return readFileSync(log, "utf8").split("\n").slice(0, -1);
+}
+
+async function waitForLaunch(log, count = 1) {
+  const signal = AbortSignal.timeout(5000);
+  while (launchRecords(log).length < count) await delay(20, undefined, { signal });
+}
+
 function fixture() {
-  const cwd = mkdtempSync(join(tmpdir(), "ab-catalog-queries-"));
+  const cwd = fixtureDirectory("ab-catalog-queries-");
   const script = join(cwd, "catalog.mjs");
   const log = join(cwd, "sessions.log");
   const model = join(cwd, "model.txt");
@@ -57,7 +155,7 @@ function fixture() {
     },
   };
   const catalog = createModelCatalog();
-  const pids = () => readFileSync(log, "utf8").trim().split("\n").map(Number);
+  const pids = () => launchRecords(log).map(Number);
   return {
     catalog,
     cwd,
@@ -74,6 +172,17 @@ function fixture() {
   };
 }
 
+test("catalog launch counts only include complete process records", (t) => {
+  const { catalog, log, pids } = fixture();
+  t.after(() => catalog.close());
+  writeFileSync(log, "");
+  assert.deepEqual(pids(), []);
+  writeFileSync(log, "123\n45");
+  assert.deepEqual(pids(), [123]);
+  writeFileSync(log, "123\n456\n");
+  assert.deepEqual(pids(), [123, 456]);
+});
+
 test("overlapping catalog reads share one supplier session and refresh still bypasses completed cache", async () => {
   const { read, sessions, model } = fixture();
   const initial = await Promise.all([read(), read(), read(), read()]);
@@ -82,6 +191,12 @@ test("overlapping catalog reads share one supplier session and refresh still byp
     Array(4).fill("first"),
   );
   assert.equal(sessions(), 1);
+  const [first, second] = initial;
+  assert.equal(first, second);
+  assert.throws(() => { first.current_model = "modified"; }, TypeError);
+  assert.throws(() => { first.models[0].label = "modified"; }, TypeError);
+  assert.throws(() => first.efforts.push({ id: "new" }), TypeError);
+  assert.equal((await read()).models[0].label, "first");
 
   writeFileSync(model, "second");
   assert.equal((await read()).current_model, "first");
@@ -119,8 +234,7 @@ test("catalog readers resolve the current CLI again after the old probe drains",
   });
   writeFileSync(hold, "");
   const original = read().then((value) => value.current_model, (error) => error.message);
-  const started = AbortSignal.timeout(5000);
-  while (!existsSync(log)) await delay(20, undefined, { signal: started });
+  await waitForLaunch(log);
   const source = readFileSync(script, "utf8");
   writeFileSync(script, source.replace(
     'readFileSync(model, "utf8")', '"intermediate executable"',
@@ -146,18 +260,14 @@ test("catalog readers resolve the current CLI again after the old probe drains",
 });
 
 function switchableDshCatalog(t) {
-  const cwd = mkdtempSync(join(tmpdir(), "ab-catalog-entry-switch-"));
+  const cwd = fixtureDirectory("ab-catalog-entry-switch-");
   const hold = join(cwd, "hold");
   const log = join(cwd, "launches.log");
-  const previous = process.env.MESH_DSH_BIN;
   writeFileSync(hold, "");
   const catalog = createModelCatalog();
   t.after(async () => {
-    if (previous === undefined) delete process.env.MESH_DSH_BIN;
-    else process.env.MESH_DSH_BIN = previous;
     if (existsSync(hold)) unlinkSync(hold);
     await catalog.close();
-    rmSync(cwd, { recursive: true, force: true });
   });
   for (const name of ["old", "current"]) {
     writeFileSync(join(cwd, `${name}.mjs`), `
@@ -186,44 +296,40 @@ function switchableDshCatalog(t) {
     ...input,
     specs: { dsh: { command: process.execPath, args: [old], available: true } },
   };
-  process.env.MESH_DSH_BIN = old;
+  fixtureEnvironment(t, { MESH_DSH_BIN: old });
   function useCurrent() {
-    process.env.MESH_DSH_BIN = join(cwd, "current.mjs");
+    fixtureEnvironment(t, { MESH_DSH_BIN: join(cwd, "current.mjs") });
   }
-  async function waitForLaunch() {
-    const ready = AbortSignal.timeout(5000);
-    while (!existsSync(log)) await delay(20, undefined, { signal: ready });
-  }
-  return { catalog, input, old, pinned, hold, log, useCurrent, waitForLaunch };
+  return { catalog, input, old, pinned, hold, log, useCurrent };
 }
 
 for (const discoveredFirst of [true, false]) {
   test(`live catalog selection is confirmed separately from a shared ${discoveredFirst ? "discovered" : "pinned"} probe`, async (t) => {
-    const { catalog, input, pinned, hold, log, useCurrent, waitForLaunch } = switchableDshCatalog(t);
+    const { catalog, input, pinned, hold, log, useCurrent } = switchableDshCatalog(t);
     const [first, second] = discoveredFirst ? [input, pinned] : [pinned, input];
     const [firstProbe, secondProbe] = [catalog.query(first), catalog.query(second)];
     const stale = discoveredFirst ? firstProbe : secondProbe;
     const fixed = discoveredFirst ? secondProbe : firstProbe;
     const result = stale.then((value) => value.current_model, (error) => error.message);
     void fixed.catch(() => {});
-    await waitForLaunch();
+    await waitForLaunch(log);
     useCurrent();
     assert.equal((await catalog.query(input, { signal: AbortSignal.timeout(5000) })).current_model, "current");
     unlinkSync(hold);
     assert.equal((await fixed).current_model, "old");
     assert.equal(await result, "CLI_CHANGED_DURING_PROBE: dsh");
     assert.equal((await catalog.query(input)).current_model, "current");
-    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["old", "current"]);
+    assert.deepEqual(launchRecords(log), ["old", "current"]);
   });
 }
 
 test("a live catalog waiter resolves the new entry after the old revision drains", async (t) => {
-  const { catalog, input, old, pinned, hold, log, useCurrent, waitForLaunch } = switchableDshCatalog(t);
+  const { catalog, input, old, pinned, hold, log, useCurrent } = switchableDshCatalog(t);
   const original = catalog.query(input).then(
     (value) => value.current_model,
     (error) => error.message,
   );
-  await waitForLaunch();
+  await waitForLaunch(log);
 
   writeFileSync(old, readFileSync(old, "utf8") + "\n// updated entry\n");
   const waiting = catalog.query(input);
@@ -236,7 +342,7 @@ test("a live catalog waiter resolves the new entry after the old revision drains
   assert.equal(await original, "CLI_CHANGED_DURING_PROBE: dsh");
   assert.equal((await waiting).current_model, "current");
   assert.equal((await fixed).current_model, "old");
-  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").sort(), ["current", "old", "old"]);
+  assert.deepEqual(launchRecords(log).sort(), ["current", "old", "old"]);
 });
 
 test("a catalog probe can run when installation metadata is unavailable", async (t) => {
@@ -244,14 +350,11 @@ test("a catalog probe can run when installation metadata is unavailable", async 
   const manifest = join(cwd, "package.json");
   writeFileSync(manifest, '{"type":"module"}');
   const stat = fs.statSync;
-  t.mock.method(fs, "statSync", (path, ...args) => {
+  mockBuiltin(t, fs, "statSync", (path, ...args) => {
     if (path === manifest) throw Object.assign(new Error("fixture metadata access denied"), { code: "EACCES" });
     return stat(path, ...args);
   });
-  syncBuiltinESMExports();
   t.after(async () => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
     await catalog.close();
   });
   assert.equal((await read()).current_model, "first");
@@ -261,7 +364,7 @@ test("a catalog probe can run when installation metadata is unavailable", async 
 });
 
 test("Codex and Cursor share one workspace catalog across model selections", async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "ab-workspace-catalog-"));
+  const cwd = fixtureDirectory("ab-workspace-catalog-");
   const log = join(cwd, "launches.log");
   const script = join(cwd, "catalog.mjs");
   writeFileSync(script, `
@@ -274,6 +377,8 @@ test("Codex and Cursor share one workspace catalog across model selections", asy
     } else {
       for await (const line of createInterface({ input: process.stdin })) {
         const { method, id, params } = JSON.parse(line);
+        if (method === "initialize" || method === "initialized" || method === "model/list")
+          appendFileSync(log + ".wire", JSON.stringify({ method, params, args: process.argv.slice(4) }) + "\\n");
         if (method === "initialize")
           console.log(JSON.stringify({ id, result: {} }));
         if (method === "model/list") {
@@ -303,12 +408,27 @@ test("Codex and Cursor share one workspace catalog across model selections", asy
     assert.deepEqual(initial.models.map(({ id }) => id), visibleModels);
     assert.ok(initial.models.every(({ efforts }) => efforts.length === 1 && efforts[0] === "low"));
     assert.equal(initial, simultaneous);
+    assert.throws(() => initial.models.splice(0, 1), TypeError);
+    assert.throws(() => initial.models[0].efforts.push("high"), TypeError);
+    if (to === "cursor") {
+      assert.throws(() => { initial.models[0].variants.low = "other"; }, TypeError);
+      assert.throws(() => initial.models[0].native_variant_ids.pop(), TypeError);
+      assert.equal(simultaneous.models[0].variants.low, "fixture-low");
+    }
     assert.equal(await catalog.query({ ...input, model: "another-model" }), initial);
     const refreshed = await catalog.query({ ...selected, refresh: true });
     assert.notEqual(refreshed, initial);
     assert.equal(await catalog.query(input), refreshed);
-    assert.equal(readFileSync(log, "utf8").split("\n").filter((agent) => agent === to).length, 2);
+    assert.equal(launchRecords(log).filter((agent) => agent === to).length, 2);
   }
+  const wire = readFileSync(log + ".wire", "utf8").trim().split("\n").map(JSON.parse);
+  const methods = ["initialize", "initialized", "model/list", "model/list"];
+  assert.deepEqual(wire.map((frame) => frame.method), [...methods, ...methods]);
+  assert.deepEqual(wire[0].args, ["app-server", "--stdio"]);
+  assert.deepEqual(wire[0].params, {
+    clientInfo: { name: "agentsbridge-options", version: readAppManifest().version },
+    capabilities: { experimentalApi: true },
+  });
 });
 
 test("a departing subscriber preserves a shared probe, and a canceled probe can be retried", async (t) => {
@@ -320,12 +440,11 @@ test("a departing subscriber preserves a shared probe, and a canceled probe can 
   writeFileSync(hold, "");
   const first = assert.rejects(catalog.query(input, { signal: firstCaller.signal }), { name: "AbortError" });
   const last = assert.rejects(catalog.query(input, { signal: lastCaller.signal }), { name: "AbortError" });
-  const started = AbortSignal.timeout(5000);
-  while (!existsSync(log)) await delay(20, undefined, { signal: started });
+  await waitForLaunch(log);
   firstCaller.abort();
   await first;
   assert.equal(pids().length, 1);
-  assert.doesNotThrow(() => process.kill(pids()[0], 0));
+  assert.equal(processPresence(pids()[0]), "running");
   // The remaining reader receives the supplier result even after the first leaves.
   const result = catalog.query(input);
   lastCaller.abort();
@@ -338,15 +457,14 @@ test("a departing subscriber preserves a shared probe, and a canceled probe can 
   const refresh = { ...input, refresh: true };
   const caller = new AbortController();
   const abandoned = assert.rejects(catalog.query(refresh, { signal: caller.signal }), { name: "AbortError" });
-  const refreshing = AbortSignal.timeout(5000);
-  while (pids().length < 2) await delay(20, undefined, { signal: refreshing });
+  await waitForLaunch(log, 2);
   caller.abort();
   await abandoned;
   const retry = catalog.query(refresh);
   unlinkSync(hold);
   assert.equal((await retry).current_model, "first");
   assert.equal(pids().length, 3);
-  assert.throws(() => process.kill(pids()[1], 0), { code: "ESRCH" });
+  assert.equal(processPresence(pids()[1]), "exited");
 });
 
 test("a shared failure preserves the provider error and a subsequent query can retry", async () => {
@@ -359,7 +477,7 @@ test("a shared failure preserves the provider error and a subsequent query can r
   }
   assert.equal(outcomes[0].reason, outcomes[1].reason);
   assert.equal(sessions(), 1);
-  assert.throws(() => process.kill(pids()[0], 0), { code: "ESRCH" });
+  assert.equal(processPresence(pids()[0]), "exited");
   unlinkSync(fail);
   assert.equal((await read()).current_model, "first");
   assert.equal(sessions(), 2);
@@ -367,22 +485,53 @@ test("a shared failure preserves the provider error and a subsequent query can r
 
 test("the cache expires at five minutes and another workspace keeps a separate query", async (t) => {
   const { read, sessions, model } = fixture();
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
+  let elapsed = 0, wall = Date.now();
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.method(Date, "now", () => wall);
   assert.equal((await read()).current_model, "first");
   writeFileSync(model, "second");
-  now += 299999;
+  elapsed = 299999;
+  wall += 3600000;
   assert.equal((await read()).current_model, "first");
   assert.equal(sessions(), 1);
 
-  now++;
-  const other = mkdtempSync(join(tmpdir(), "ab-other-catalog-queries-"));
+  elapsed++;
+  wall -= 7200000;
+  const other = fixtureDirectory("ab-other-catalog-queries-");
   const results = await Promise.all([read(), read(false, other)]);
   assert.deepEqual(
     results.map((result) => result.current_model),
     ["second", "second"],
   );
   assert.equal(sessions(), 3);
+});
+
+test("refreshing an existing catalog at capacity only replaces its own value", async (t) => {
+  const cwd = fixtureDirectory("ab-catalog-capacity-");
+  const script = join(cwd, "cursor.mjs");
+  writeFileSync(script, 'console.log("fixture-low - Fixture low");');
+  const catalog = createModelCatalog();
+  t.after(async () => {
+    await catalog.close();
+  });
+  const read = (id, refresh = false) => catalog.query({
+    to: "cursor",
+    cwd,
+    specs: { cursor: { available: true, command: process.execPath, args: [script, String(id)] } },
+    refresh,
+  });
+
+  const first = await read(0);
+  for (let i = 1; i < 31; i += 2) await Promise.all([read(i), read(i + 1)]);
+  const last = await read(31);
+  const replacement = await read(31, true);
+  assert.notEqual(replacement, last);
+  assert.equal(await read(0), first);
+  const refreshedFirst = await read(0, true);
+  assert.notEqual(refreshedFirst, first);
+  await read(32);
+  assert.notEqual(await read(0), refreshedFirst);
+  assert.equal(await read(31), replacement);
 });
 
 test("catalog instances keep separate caches and can close independently", async () => {
@@ -414,64 +563,58 @@ test("closing ignores admission failures and still waits for pending requests", 
   assert.deepEqual(errors, [...Array(10).fill("MODEL_CATALOG_CLOSED"), "MODEL_CATALOG_BUSY"]);
 });
 
-test("closing waits for probe cleanup and reports an actual cleanup failure", async (t) => {
-  const { catalog, cwd, read } = fixture();
-  const started = Promise.withResolvers();
+function failFirstProbeCleanup(t, failure) {
+  const entered = Promise.withResolvers();
   const finish = Promise.withResolvers();
-  const failure = new Error("fixture probe cleanup failure");
   const original = Rpc.prototype.destroy;
   let attempts = 0;
   t.mock.method(Rpc.prototype, "destroy", async function () {
-    attempts++;
+    const first = ++attempts === 1;
     await original.call(this);
-    if (attempts > 1) return;
-    started.resolve();
+    if (!first) return;
+    entered.resolve();
     await finish.promise;
     throw failure;
   });
+  t.after(() => finish.resolve());
+  return { entered: entered.promise, release: finish.resolve, attempts: () => attempts };
+}
+
+test("closing waits for probe cleanup and reports an actual cleanup failure", async (t) => {
+  const { catalog, cwd, read } = fixture();
+  const failure = new Error("fixture probe cleanup failure");
+  const probe = failFirstProbeCleanup(t, failure);
   const failures = [];
   const options = { onCleanupFailure: (failure) => failures.push(failure) };
   const queries = [1, 2].map(() =>
     assert.rejects(read(false, cwd, options), (error) => error === failure),
   );
-  await started.promise;
+  await probe.entered;
   const closing = assert.rejects(catalog.close(), (error) => error === failure);
-  finish.resolve();
+  probe.release();
   await Promise.all([...queries, closing]);
   assert.equal(failures.length, 2);
   assert.equal(failures[0].error, failure);
+  assert.equal(failures[0], failures[1]);
+  assert.throws(() => { failures[0].retry = () => Promise.resolve(); }, TypeError);
+  assert.throws(() => { failures[1].error = undefined; }, TypeError);
   const retry = failures[0].retry();
   assert.equal(failures[1].retry(), retry);
   await retry;
-  assert.equal(attempts, 2);
+  assert.equal(probe.attempts(), 2);
 });
 
 test("only a live reader waiting for a retired probe receives its failed cleanup", async (t) => {
   const { catalog, cwd, read, hold, log } = fixture();
-  const enterCleanup = Promise.withResolvers();
-  const finishCleanup = Promise.withResolvers();
-  t.after(async () => {
-    finishCleanup.resolve();
-    await catalog.close();
-  });
   const failure = new Error("fixture retired probe cleanup failure");
-  const original = Rpc.prototype.destroy;
-  let attempts = 0;
-  t.mock.method(Rpc.prototype, "destroy", async function () {
-    attempts++;
-    await original.call(this);
-    if (attempts > 1) return;
-    enterCleanup.resolve();
-    await finishCleanup.promise;
-    throw failure;
-  });
+  const probe = failFirstProbeCleanup(t, failure);
+  t.after(() => catalog.close());
   writeFileSync(hold, "");
   const first = new AbortController();
   const pending = assert.rejects(read(false, cwd, { signal: first.signal }), (error) => error === failure);
-  const started = AbortSignal.timeout(5000);
-  while (!existsSync(log)) await delay(20, undefined, { signal: started });
+  await waitForLaunch(log);
   first.abort();
-  await enterCleanup.promise;
+  await probe.entered;
   const departing = new AbortController();
   let abandonedCleanup;
   const abandoned = assert.rejects(read(false, cwd, {
@@ -484,12 +627,12 @@ test("only a live reader waiting for a retired probe receives its failed cleanup
   const waiting = assert.rejects(read(false, cwd, {
     onCleanupFailure: (value) => { cleanup = value; },
   }), (error) => error === failure);
-  finishCleanup.resolve();
+  probe.release();
   await Promise.all([pending, waiting]);
   assert.equal(abandonedCleanup, undefined);
   assert.equal(cleanup?.error, failure);
   await cleanup.retry();
-  assert.equal(attempts, 2);
+  assert.equal(probe.attempts(), 2);
 });
 
 for (const trigger of ["close", "same-key query", "failed close"]) {
@@ -521,35 +664,34 @@ for (const trigger of ["close", "same-key query", "failed close"]) {
     writeFileSync(hold, "");
     const caller = new AbortController();
     const pending = assert.rejects(read(false, cwd, { signal: caller.signal }), (error) => error === firstFailure);
-    const started = AbortSignal.timeout(5000);
-    while (!existsSync(log)) await delay(20, undefined, { signal: started });
+    await waitForLaunch(log);
     caller.abort();
     await pending;
     const [supplier] = pids();
-    assert.doesNotThrow(() => process.kill(supplier, 0));
+    assert.equal(processPresence(supplier), "running");
 
     if (trigger === "same-key query") {
       const next = Promise.all([read(), read()]);
       void next.catch(() => {});
       await retryStarted.promise;
       assert.equal(pids().length, 1);
-      assert.doesNotThrow(() => process.kill(supplier, 0));
+      assert.equal(processPresence(supplier), "running");
       unlinkSync(hold);
       allowRetry.resolve();
       const [first, second] = await next;
       assert.equal(first, second);
       assert.equal(first.current_model, "first");
-      assert.throws(() => process.kill(supplier, 0), { code: "ESRCH" });
+      assert.equal(processPresence(supplier), "exited");
       assert.equal(pids().length, 2);
       assert.equal(attempts, 3);
     } else {
       allowRetry.resolve();
       if (trigger === "failed close") {
         await assert.rejects(catalog.close(), (error) => error === retryFailure);
-        assert.doesNotThrow(() => process.kill(supplier, 0));
+        assert.equal(processPresence(supplier), "running");
       } else {
         await catalog.close();
-        assert.throws(() => process.kill(supplier, 0), { code: "ESRCH" });
+        assert.equal(processPresence(supplier), "exited");
       }
       assert.equal(attempts, 2);
     }
@@ -557,18 +699,8 @@ for (const trigger of ["close", "same-key query", "failed close"]) {
 }
 
 test("catalog RPC uses bridge discovery and accepts the requested model", async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "ab-catalog-discovery-"));
-  for (const [key, value] of Object.entries({
-    MESH_DSH_BIN: resolve("tests/fixtures/fake-cli.mjs"),
-    FAKE_MODE: "catalog",
-  })) {
-    const original = process.env[key];
-    process.env[key] = value;
-    t.after(() => {
-      if (original === undefined) delete process.env[key];
-      else process.env[key] = original;
-    });
-  }
+  const home = fixtureDirectory("ab-catalog-discovery-");
+  fixtureEnvironment(t, { MESH_DSH_BIN: fakeCliPath, FAKE_MODE: "catalog" });
   const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
   t.after(() => daemon.close({ preserve: true }));
   const catalog = await callEndpoint(daemon.descriptor, "modelOptions", {
@@ -585,67 +717,8 @@ test("catalog RPC uses bridge discovery and accepts the requested model", async 
   assert.equal(defaultCatalog.current_model, "fixture-primary");
 });
 
-test("an abandoned model-options RPC releases its supplier probe", { timeout: 12000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-catalog-disconnect-"));
+async function withHeldCatalog(t, home, check) {
   const script = join(home, "fixture.mjs");
-  const pidPath = join(home, "probe.pid");
-  const release = join(home, "release");
-  writeFileSync(script, `
-    import { existsSync, writeFileSync } from "node:fs";
-    import { createInterface } from "node:readline";
-    import { setTimeout as delay } from "node:timers/promises";
-    for await (const line of createInterface({ input: process.stdin })) {
-      const { id, method } = JSON.parse(line);
-      if (method === "initialize") {
-        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } }));
-      } else if (method === "session/new") {
-        writeFileSync("probe.pid", String(process.pid));
-        while (!existsSync("release")) await delay(20);
-        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "fixture", configOptions: [] } }));
-      }
-    }
-  `);
-  const previousBin = process.env.MESH_DSH_BIN;
-  process.env.MESH_DSH_BIN = script;
-  let daemon;
-  const controller = new AbortController();
-  try {
-    daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
-    const call = assert.rejects(callEndpoint(daemon.descriptor, "modelOptions", { to: "dsh", cwd: home }, {
-      signal: controller.signal,
-    }), { name: "AbortError" });
-    const started = AbortSignal.timeout(5000);
-    while (!existsSync(pidPath)) await delay(20, undefined, { signal: started });
-    const pid = Number(readFileSync(pidPath, "utf8"));
-    controller.abort();
-    await call;
-    const exited = AbortSignal.timeout(2500);
-    while (true) {
-      try {
-        process.kill(pid, 0);
-      } catch (error) {
-        if (error.code === "ESRCH") break;
-        throw error;
-      }
-      await delay(20, undefined, { signal: exited });
-    }
-  } finally {
-    controller.abort();
-    writeFileSync(release, "");
-    try {
-      await daemon?.close();
-    } finally {
-      if (previousBin === undefined) delete process.env.MESH_DSH_BIN;
-      else process.env.MESH_DSH_BIN = previousBin;
-    }
-  }
-});
-
-test("bridge shutdown drains active model probes and cancels queued requests", { timeout: 15000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-catalog-shutdown-"));
-  const script = join(home, "fixture.mjs");
-  const workspaces = ["first", "second", "queued"].map((name) => join(home, name));
-  for (const cwd of workspaces) mkdirSync(cwd);
   const release = join(home, "release");
   writeFileSync(script, `
     import { existsSync, writeFileSync } from "node:fs";
@@ -660,16 +733,48 @@ test("bridge shutdown drains active model probes and cancels queued requests", {
       } else if (method === "session/new") {
         writeFileSync("probe.pid", String(process.pid));
         while (!existsSync(release)) await delay(20);
-        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "fixture" } }));
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "fixture", configOptions: [] } }));
       } else throw new Error(method);
     }
   `);
-  const previousBin = process.env.MESH_DSH_BIN;
-  process.env.MESH_DSH_BIN = script;
+  fixtureEnvironment(t, { MESH_DSH_BIN: script });
   const requests = [];
-  let daemon;
+  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
   try {
-    daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+    await check(daemon, requests);
+  } finally {
+    try {
+      writeFileSync(release, "");
+      await Promise.all(requests);
+    } finally {
+      await daemon.close();
+    }
+  }
+}
+
+test("an abandoned model-options RPC releases its supplier probe", { timeout: 12000 }, async (t) => {
+  const home = fixtureDirectory("ab-catalog-disconnect-");
+  await withHeldCatalog(t, home, async (daemon) => {
+    const controller = new AbortController();
+    const call = assert.rejects(callEndpoint(daemon.descriptor, "modelOptions", { to: "dsh", cwd: home }, {
+      signal: controller.signal,
+    }), { name: "AbortError" });
+    const started = waitForPidMarker(join(home, "probe.pid"), {
+      timeout: 5000,
+      assertCurrent: () => controller.signal.throwIfAborted(),
+    });
+    // Observe both results immediately. Either failure ends the other wait.
+    const abort = () => controller.abort();
+    const [pid] = await Promise.all([started.finally(abort), call.finally(abort)]);
+    await waitForFixtureExit(pid, 2500);
+  });
+});
+
+test("bridge shutdown drains active model probes and cancels queued requests", { timeout: 15000 }, async (t) => {
+  const home = fixtureDirectory("ab-catalog-shutdown-");
+  const workspaces = ["first", "second", "queued"].map((name) => join(home, name));
+  for (const cwd of workspaces) mkdirSync(cwd);
+  await withHeldCatalog(t, home, async (daemon, requests) => {
     const call = (method, params) => callEndpoint(daemon.descriptor, method, params, {
       signal: AbortSignal.timeout(8000),
     });
@@ -691,41 +796,111 @@ test("bridge shutdown drains active model probes and cancels queued requests", {
       return result;
     }
     const pids = workspaces.map((cwd) => join(cwd, "probe.pid"));
-    const started = AbortSignal.timeout(5000);
     request(workspaces[0]);
     request(workspaces[1]);
-    while (!pids.slice(0, 2).every(existsSync)) await delay(20, undefined, { signal: started });
+    const active = await Promise.all(pids.slice(0, 2).map(path => waitForPidMarker(path, { timeout: 5000 })));
     request(workspaces[2]);
     assert.equal((await call("ping")).ok, true);
     assert.equal(existsSync(pids[2]), false);
 
     assert.deepEqual(await call("shutdown", { preserve: true }), { ok: true });
-    const deadline = new AbortController();
-    try {
-      const results = await Promise.race([
-        Promise.all([daemon.released, ...requests]),
-        delay(2000, null, { signal: deadline.signal }),
-      ]);
-      assert.deepEqual(results?.slice(1), Array.from({ length: 3 }, () => ({
-        status: 400,
-        connection: "close",
-        body: { error: "BRIDGE_RELOADING" },
-      })));
-    } finally {
-      deadline.abort();
-    }
-    for (const path of pids.slice(0, 2)) {
-      assert.throws(() => process.kill(Number(readFileSync(path, "utf8")), 0), { code: "ESRCH" });
+    const results = await waitForStep(
+      Promise.all([daemon.released, ...requests]), "reload did not release the catalog requests", 2000,
+    );
+    assert.deepEqual(results.slice(1), Array.from({ length: 3 }, () => ({
+      status: 400,
+      connection: "close",
+      body: { error: "BRIDGE_RELOADING" },
+    })));
+    for (const [index, pid] of active.entries()) {
+      assert.equal(readPidMarker(pids[index])?.pid, pid);
+      assert.equal(processPresence(pid), "exited");
     }
     assert.equal(existsSync(pids[2]), false);
-  } finally {
-    writeFileSync(release, "");
-    try {
-      await Promise.all(requests);
-      await daemon?.close();
-    } finally {
-      if (previousBin === undefined) delete process.env.MESH_DSH_BIN;
-      else process.env.MESH_DSH_BIN = previousBin;
-    }
-  }
+  });
 });
+
+test("a pinned catalog launch keeps the arguments that formed its cache key", async (t) => {
+  const { catalog, read, cwd, specs, model, sessions } = fixture();
+  t.after(() => catalog.close());
+  const otherModel = join(cwd, "second.txt");
+  writeFileSync(otherModel, "second");
+  const first = read();
+  specs.antigravity.args[2] = otherModel;
+  const second = read();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.current_model, "first");
+  assert.equal(b.current_model, "second");
+  specs.antigravity.args[2] = model;
+  assert.equal(await read(), a);
+  assert.equal(sessions(), 2);
+});
+
+test("Cursor catalog closes command input and tolerates empty output lines", async (t) => {
+  const cwd = fixtureDirectory("ab-cursor-catalog-eof-");
+  const script = join(cwd, "catalog.mjs");
+  writeFileSync(script, `
+    const deadline = setTimeout(() => process.exit(29), 1500);
+    process.stdin.resume();
+    process.stdin.once("end", () => {
+      clearTimeout(deadline);
+      process.stdout.write("\\n".repeat(24000) + "fixture-low - Fixture\\r\\n");
+    });
+  `);
+  const catalog = createModelCatalog();
+  t.after(() => catalog.close());
+  const options = await catalog.query({
+    to: "cursor", cwd, specs: { cursor: { command: process.execPath, args: [script], available: true } },
+  });
+  assert.equal(options.models[0].id, "fixture");
+  assert.equal(options.models[0].variants.low, "fixture-low");
+});
+
+test("Cursor catalog rejects excess output before parsing or caching an incomplete list", async (t) => {
+  const cwd = fixtureDirectory("ab-cursor-catalog-size-");
+  const script = join(cwd, "catalog.mjs");
+  writeFileSync(script, `
+    process.stdout.write("fixture-low - Fixture\\n" + "x".repeat(1024 * 1024) + "\\n");
+  `);
+  const catalog = createModelCatalog();
+  t.after(() => catalog.close());
+  const specs = { cursor: { command: process.execPath, args: [script], available: true } };
+  await assert.rejects(catalog.query({ to: "cursor", cwd, specs }), /MODEL_CATALOG_TOO_LARGE/);
+});
+
+for (const failRetry of [false, true]) {
+  test(`a cache hit waits for recovery after refresh cleanup fails ${failRetry ? "twice" : "once"}`, async (t) => {
+    const { catalog, read, cwd, sessions } = fixture();
+    const first = await read();
+    const destroy = Rpc.prototype.destroy;
+    const initial = new Error("initial cleanup failure");
+    const retry = new Error("retry cleanup failure");
+    let pending;
+    let attempts = 0;
+    t.mock.method(Rpc.prototype, "destroy", async function () {
+      pending = this;
+      if (++attempts === 1) throw initial;
+      if (failRetry && attempts === 2) throw retry;
+      await destroy.call(this);
+      pending = undefined;
+    });
+    t.after(async () => {
+      await Promise.allSettled([catalog.close()]);
+      if (pending) await destroy.call(pending);
+    });
+    const handles = [];
+    const observe = (refresh) => read(refresh, cwd, { onCleanupFailure: handle => handles.push(handle) });
+    await assert.rejects(observe(true), (error) => error === initial);
+    assert.ok(pending);
+    if (failRetry) {
+      await assert.rejects(observe(false), (error) => error === retry);
+      assert.equal(handles.length, 2);
+      assert.equal(handles[0], handles[1]);
+    }
+    const readers = await Promise.all([read(), read()]);
+    assert.equal(pending, undefined);
+    assert.equal(attempts, failRetry ? 3 : 2);
+    assert.equal(sessions(), 2);
+    for (const result of readers) assert.equal(result, first);
+  });
+}

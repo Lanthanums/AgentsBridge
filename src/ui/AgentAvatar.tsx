@@ -1,7 +1,7 @@
 import React, { useRef } from "react";
-import { names } from "./model.mjs";
+import { agentName } from "./presentation";
 import { Icon } from "./Icon";
-import { avatarEffects, avatarStates } from "./avatar-state.mjs";
+import { avatarEffects, avatarStyle } from "./avatar-state.ts";
 import { avatarArt, Wrench } from "./avatar-art";
 
 const strokes: Record<string, string> = {
@@ -109,33 +109,32 @@ function Badge({
 }
 
 export function AgentAvatar({
-  agent,
+  agent: identity,
   state = "idle",
   size = "medium",
   pulse,
   phase = 0,
-  icons,
   animate = true,
   frozen = false,
   facing,
 }: {
-  agent: string;
+  agent: string | null | undefined;
   state?: string;
   size?: "large" | "medium" | "micro";
   pulse?: { key: string; type: string; age?: number };
   phase?: number;
-  icons?: Record<string, string>;
   animate?: boolean;
   frozen?: boolean;
   facing?: "left" | "right";
 }) {
-  const visual = avatarStates[state] || avatarStates.working;
+  const agent = typeof identity === "string" ? identity : "";
+  const visual = avatarStyle(state);
   const effect = pulse && avatarEffects[pulse.type];
   const paused = frozen && Boolean(visual.loop || effect);
-  const badge = paused ? avatarStates.paused : visual;
+  const badge = paused ? avatarStyle("paused") : visual;
   const Art = avatarArt[agent];
-  const name = names[agent] || agent;
-  const offset = (agent.charCodeAt(0) * 13 + phase * 173) % 1400;
+  const name = agentName(agent);
+  const offset = ((agent.charCodeAt(0) || 0) * 13 + phase * 173) % 1400;
   const initialAge = useRef<{ key?: string; age: number }>({ age: 0 });
   if (initialAge.current.key !== pulse?.key)
     initialAge.current = { key: pulse?.key, age: pulse?.age || 0 };
@@ -168,13 +167,6 @@ export function AgentAvatar({
         >
           <Art state={state} />
         </svg>
-      ) : icons?.[agent] ? (
-        <img
-          className="avatar-art"
-          src={icons[agent]}
-          alt=""
-          draggable={false}
-        />
       ) : (
         <span className="avatar-fallback" aria-hidden="true">
           {agent === "user" || agent === "bridge" ? (

@@ -1,10 +1,18 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import type { PresentationView } from "./use-presentation-clock";
+
+export function motionDuration(
+  property: `--motion-${string}` | "--avatar-event",
+  tokens = getComputedStyle(document.documentElement),
+) {
+  const time = tokens.getPropertyValue(property).trim();
+  return parseFloat(time) * (time.endsWith("ms") ? 1 : 1000);
+}
 
 export function motion(duration: string, curve = "enter") {
   const tokens = getComputedStyle(document.documentElement);
-  const time = tokens.getPropertyValue(`--motion-${duration}`).trim();
   return {
-    duration: parseFloat(time) * (time.endsWith("ms") ? 1 : 1000),
+    duration: motionDuration(`--motion-${duration}`, tokens),
     easing: tokens.getPropertyValue(`--ease-${curve}`).trim(),
   };
 }
@@ -12,42 +20,59 @@ export function motion(duration: string, curve = "enter") {
 export const reducedMotion = () =>
   matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+const sharedAnchor = "[data-shared-agent]";
+
 function screenBox(el: Element) {
   const { x, y, width, height } = el.getBoundingClientRect();
   return { x: x + window.screenX, y: y + window.screenY, width, height };
 }
 
+function avatarStart(from: ReturnType<typeof screenBox>, to: ReturnType<typeof screenBox>, expanded: boolean) {
+  const scale = Math.max(0.7, Math.min(expanded ? 1.4 : 1.12, from.width / to.width));
+  // Only the graph has space for translation. In the strip and dock the
+  // same movement crosses the text or the edge of the native window.
+  if (!expanded) return `scale(${scale})`;
+  const dx = from.x + from.width / 2 - to.x - to.width / 2;
+  const dy = from.y + from.height / 2 - to.y - to.height / 2;
+  const limit = (value: number, max: number) => Math.max(-max, Math.min(max, value));
+  return `translate(${limit(dx, 36)}px, ${limit(dy, 22)}px) scale(${scale})`;
+}
+
 export function useViewMotion(
-  view: string,
+  view: PresentationView,
   transitioning: boolean | undefined,
-  preview: boolean,
   revision = 0,
 ) {
+  useEffect(() => {
+    document.body.classList.toggle("window-transitioning", Boolean(transitioning));
+    document.body.classList.toggle("compact-window", view !== "note");
+  }, [transitioning, view]);
+
   const previous = useRef<{
-    view: string;
+    view: PresentationView;
     agent: string;
     box: ReturnType<typeof screenBox>;
   } | null>(null);
-  const committed = useRef<{ view: string; revision: number } | null>(null);
+  const committed = useRef<{ view: PresentationView; revision: number } | null>(null);
+
+  function rememberAnchor(root: ParentNode) {
+    const anchor = root.querySelector<HTMLElement>(sharedAnchor);
+    const agent = anchor?.dataset.sharedAgent;
+    // An empty view breaks continuity even if the same agent returns later.
+    previous.current = anchor && agent ? { view, agent, box: screenBox(anchor) } : null;
+  }
+
   useLayoutEffect(() => {
     if (transitioning !== false || committed.current?.revision === revision)
       return;
     const surface = document.querySelector("#root > main");
     if (!surface) return;
-    const target = surface.querySelector<HTMLElement>("[data-shared-agent]");
+    const target = surface.querySelector<HTMLElement>(sharedAnchor);
     const avatar = target?.querySelector(".agent-icon");
     const old = previous.current;
     const track = () => {
-      if (!surface.isConnected) return;
-      const anchor = surface.querySelector<HTMLElement>("[data-shared-agent]");
-      if (anchor?.dataset.sharedAgent)
-        previous.current = {
-          view,
-          agent: anchor.dataset.sharedAgent,
-          box: screenBox(anchor),
-        };
+      if (surface.isConnected) rememberAnchor(surface);
     };
-    track();
     const reduced = reducedMotion();
     const snap = view === "ball" && committed.current?.view !== "ball";
     const surfaceAnimation = !committed.current
@@ -77,18 +102,9 @@ export function useViewMotion(
       old.agent === target.dataset.sharedAgent &&
       !reduced
     ) {
-      const box = screenBox(target);
-      // Native compact windows clip their contents to their committed bounds.
-      const dx = old.box.x + old.box.width / 2 - box.x - box.width / 2;
-      const dy = old.box.y + old.box.height / 2 - box.y - box.height / 2;
-      const maxX = view === "ball" && !preview ? 10 : 36;
-      const limit = (value: number, max: number) =>
-        Math.max(-max, Math.min(max, value));
       shared = avatar.animate(
         [
-          {
-            transform: `translate(${limit(dx, maxX)}px, ${limit(dy, 22)}px) scale(${Math.max(0.7, Math.min(1.4, old.box.width / box.width))})`,
-          },
+          { transform: avatarStart(old.box, screenBox(target), view === "note") },
           { transform: "translate(0, 0) scale(1)" },
         ],
         motion("slow", "spring"),
@@ -107,15 +123,9 @@ export function useViewMotion(
     // Mode metadata can arrive before the native geometry commits.
   }, [transitioning, revision]);
 
-  // The active agent can change without a window transition.
+  // Sample after each committed render, including agent changes without a transition.
   useLayoutEffect(() => {
     if (transitioning || committed.current?.view !== view) return;
-    const target = document.querySelector<HTMLElement>("[data-shared-agent]");
-    if (target?.dataset.sharedAgent)
-      previous.current = {
-        view,
-        agent: target.dataset.sharedAgent,
-        box: screenBox(target),
-      };
+    rememberAnchor(document);
   });
 }

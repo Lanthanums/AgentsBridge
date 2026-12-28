@@ -1,22 +1,24 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import fsPromises from "node:fs/promises";
 import http from "node:http";
-import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { waitForStep } from "../scripts/verification-step.mjs";
+import { mockBuiltin } from "./fixtures/builtin-mocks.mjs";
+import { recordCompletedWork } from "./fixtures/controlled-collaboration.mjs";
+import { fixtureDaemon } from "./fixtures/daemon.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
 import { callEndpoint } from "../src/bridge/client.mjs";
-import { startDaemon } from "../src/bridge/daemon.mjs";
 import { handleRpcHttp } from "../src/bridge/rpc-http.mjs";
 
 async function handle(chunks, {
   complete = true,
   shutdownSignal = new AbortController().signal,
   scopeSignal,
+  audit,
   rpc = (method, params, scope) => ({ method, params, scope }),
 } = {}) {
   const request = Readable.from(chunks);
@@ -36,7 +38,7 @@ async function handle(chunks, {
     rpc,
     scope: { agent: "dsh" },
     scopeSignal,
-    audit: (error) => errors.push(error.message),
+    audit: audit ?? ((error) => errors.push(error.message)),
     shutdownSignal,
   });
   assert.equal(response.listenerCount("close"), 0);
@@ -115,49 +117,85 @@ test("credential revocation leaves an admitted RPC operation to its method polic
   assert.deepEqual(settled.errors, []);
 });
 
-test("the daemon can still answer RPC errors when its audit destination is unwritable", async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-rpc-audit-"));
+test("the daemon can still answer RPC errors when its audit destination is unwritable", async (t) => {
+  const home = fixtureDirectory("ab-rpc-audit-");
   mkdirSync(join(home, "bridge.log"));
-  const daemon = await startDaemon({
-    home,
-    engineOptions: { ui: async () => {} },
-  });
-  try {
-    await assert.rejects(
-      callEndpoint(daemon.descriptor, "unknown"),
-      /UNKNOWN_METHOD/,
-    );
-    assert.equal((await callEndpoint(daemon.descriptor, "ping")).ok, true);
-  } finally {
-    await daemon.close();
-  }
+  const daemon = await fixtureDaemon(t, home);
+  await assert.rejects(
+    callEndpoint(daemon.descriptor, "unknown"),
+    /UNKNOWN_METHOD/,
+  );
+  assert.equal((await callEndpoint(daemon.descriptor, "ping")).ok, true);
 });
 
-test("content-addressed references verify the bytes that will be decoded", { timeout: 5000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-reference-identity-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+test("content-addressed references verify the bytes that will be decoded", { timeout: 5000 }, async (t) => {
+  const home = fixtureDirectory("ab-reference-identity-");
+  const daemon = await fixtureDaemon(t, home);
   const read = (path) => callEndpoint(daemon.descriptor, "readRef", { path });
-  try {
-    const body = "�";
-    const ref = daemon.journal.blob(body);
-    assert.equal(await read(ref.path), body);
-    // This corrupt byte would also decode to the replacement character.
-    writeFileSync(ref.path, Buffer.from([0xff]));
-    await assert.rejects(read(ref.path), /BLOB_HASH_MISMATCH/);
-    assert.deepEqual(daemon.journal.blob(body), ref);
-    assert.equal(await read(ref.path), body);
-    const legacy = join(home, "blobs", "legacy.txt");
-    writeFileSync(legacy, "legacy reference");
-    assert.equal(await read(legacy), "legacy reference");
-  } finally {
-    await daemon.close();
-    await fsPromises.rm(home, { recursive: true, force: true });
-  }
+  const body = "�";
+  const ref = daemon.journal.blob(body);
+  assert.equal(await read(ref.path), body);
+  // This corrupt byte would also decode to the replacement character.
+  writeFileSync(ref.path, Buffer.from([0xff]));
+  await assert.rejects(read(ref.path), /BLOB_HASH_MISMATCH/);
+  assert.deepEqual(daemon.journal.blob(body), ref);
+  assert.equal(await read(ref.path), body);
+  const legacy = join(home, "blobs", "legacy.txt");
+  const payload = Buffer.concat([Buffer.from("旧附件🙂"), Buffer.from([0xff, 0, 0xf0, 0x9f])]);
+  writeFileSync(legacy, payload);
+  assert.equal(await read(legacy), payload.toString("utf8"));
+});
+
+test("the live blob root can move but nested redirects still need a published handoff", async (t) => {
+  const root = fixtureDirectory("ab-blob-store-");
+  const link = process.platform === "win32" ? "junction" : "dir";
+  const home = join(root, "home");
+  const store = join(root, "store");
+  const nested = join(store, "archive");
+  const other = join(root, "other");
+  const blobs = join(home, "blobs");
+  for (const dir of [home, store, nested, other]) mkdirSync(dir);
+  symlinkSync(store, blobs, link);
+  symlinkSync(nested, join(blobs, "alias"), link);
+  symlinkSync(other, join(blobs, "linked"), link);
+  writeFileSync(join(nested, "legacy.txt"), "legacy");
+  writeFileSync(join(other, "public.txt"), "published");
+  const daemon = await fixtureDaemon(t, home);
+  const read = (path) => callEndpoint(daemon.descriptor, "readRef", { path });
+  assert.equal(await read(daemon.journal.blob("stored").path), "stored");
+  assert.equal(await read(join(blobs, "archive", "legacy.txt")), "legacy");
+  assert.equal(await read(join(blobs, "alias", "legacy.txt")), "legacy");
+  const redirected = join(blobs, "linked", "public.txt");
+  await assert.rejects(read(redirected), /Reference outside bridge content/);
+  const round = daemon.engine.create({ cwd: home, goal: "fixture" });
+  daemon.engine.record(round, "handoff.generated", { path: redirected });
+  assert.equal(await read(redirected), "published");
+  await assert.rejects(read(join(other, "public.txt")), /Reference outside bridge content/);
+});
+
+test("a blob path must still resolve to the authorized file when its read returns", async (t) => {
+  const home = fixtureDirectory("ab-blob-retarget-");
+  const daemon = await fixtureDaemon(t, home);
+  const { path } = daemon.journal.blob("original");
+  const directory = join(home, "blobs");
+  const original = fsPromises.readFile;
+  mockBuiltin(t, fsPromises, "readFile", async (file, options) => {
+    const result = await original(file, options);
+    if (file === path) {
+      renameSync(directory, join(home, "retired"));
+      const replacement = join(home, "new-store");
+      mkdirSync(replacement);
+      symlinkSync(replacement, directory, process.platform === "win32" ? "junction" : "dir");
+      writeFileSync(path, "replacement");
+    }
+    return result;
+  });
+  await assert.rejects(callEndpoint(daemon.descriptor, "readRef", { path }), /Reference outside bridge content/);
 });
 
 test("a pending reference read leaves other RPCs responsive and stops on disconnect", { timeout: 5000 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "ab-reference-rpc-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+  const home = fixtureDirectory("ab-reference-rpc-");
+  const daemon = await fixtureDaemon(t, home);
   const body = "完整正文🙂";
   const { path } = daemon.journal.blob(body);
   const firstRead = Promise.withResolvers();
@@ -166,7 +204,7 @@ test("a pending reference read leaves other RPCs responsive and stops on disconn
   const disconnected = Promise.withResolvers();
   let firstReadSettled = false;
   const original = fsPromises.readFile;
-  const mock = t.mock.method(fsPromises, "readFile", async (file, options) => {
+  mockBuiltin(t, fsPromises, "readFile", async (file, options) => {
     if (file !== path) return original(file, options);
     assert.ok(options.signal instanceof AbortSignal);
     if (!firstReadSettled) {
@@ -184,7 +222,6 @@ test("a pending reference read leaves other RPCs responsive and stops on disconn
       secondRead.resolve();
     });
   });
-  syncBuiltinESMExports();
   const caller = new AbortController();
   const read = (options) => callEndpoint(daemon.descriptor, "readRef", { path }, options);
   try {
@@ -212,20 +249,17 @@ test("a pending reference read leaves other RPCs responsive and stops on disconn
   } finally {
     caller.abort();
     release.resolve();
-    mock.mock.restore();
-    syncBuiltinESMExports();
-    await daemon.close();
   }
 });
 
 test("reference authorization must still hold when the asynchronous read returns", { timeout: 5000 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "ab-reference-grant-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+  const home = fixtureDirectory("ab-reference-grant-");
+  const daemon = await fixtureDaemon(t, home);
   const collaboration = daemon.engine.create({ cwd: home, goal: "fixture" });
-  const [{ env }] = daemon.engine.mcpServers(collaboration, { to: "dsh", hop: 0, epoch: collaboration.epoch });
-  const token = env.find(({ name }) => name === "AGENTSBRIDGE_TOKEN").value;
-  const scoped = { url: daemon.descriptor.url, token };
-  const { path: blob } = daemon.journal.blob("scoped fixture");
+  const scoped = daemon.issueWorkerEndpoint(collaboration, { to: "dsh", hop: 0, epoch: collaboration.epoch });
+  const ref = daemon.journal.blob("scoped fixture");
+  daemon.engine.record(collaboration, "output.batch", { ref });
+  const { path: blob } = ref;
   const handoff = join(home, "published.txt");
   writeFileSync(handoff, "published fixture");
   daemon.engine.record(collaboration, "handoff.generated", { path: handoff });
@@ -238,14 +272,13 @@ test("reference authorization must still hold when the asynchronous read returns
     [handoff, Promise.withResolvers()],
   ]);
   const original = fsPromises.readFile;
-  const mock = t.mock.method(fsPromises, "readFile", async (path, options) => {
+  mockBuiltin(t, fsPromises, "readFile", async (path, options) => {
     if (started.has(path)) {
       started.get(path).resolve();
       await release.get(path).promise;
     }
     return original(path, options);
   });
-  syncBuiltinESMExports();
   try {
     const scopedRead = assert.rejects(callEndpoint(scoped, "readRef", { path: blob }), /STALE_EPOCH/);
     const ownerRead = assert.rejects(
@@ -261,19 +294,21 @@ test("reference authorization must still hold when the asynchronous read returns
     await scopedRead;
   } finally {
     for (const item of release.values()) item.resolve();
-    mock.mock.restore();
-    syncBuiltinESMExports();
-    await daemon.close();
   }
 });
 
-test("only an accepted shutdown releases pending reference reads", { timeout: 5000 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "ab-reference-shutdown-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+async function queuedRpcTask(t, home) {
+  const daemon = await fixtureDaemon(t, home);
   const { engine } = daemon;
   const collaboration = engine.create({ cwd: home, goal: "fixture" });
   const task = { task_id: "fixture-task", agent: "dsh" };
   engine.record(collaboration, "task.queued", { from: "codex", to: "dsh", body: "fixture" }, task);
+  return { daemon, engine, collaboration, task };
+}
+
+test("only an accepted shutdown releases pending reference reads", { timeout: 5000 }, async (t) => {
+  const home = fixtureDirectory("ab-reference-shutdown-");
+  const { daemon, engine, collaboration, task } = await queuedRpcTask(t, home);
 
   const blob = daemon.journal.blob("blob fixture");
   const handoff = join(home, "handoff-fixture.txt");
@@ -284,13 +319,12 @@ test("only an accepted shutdown releases pending reference reads", { timeout: 50
     release: Promise.withResolvers(),
   }]));
   const original = fsPromises.readFile;
-  const mock = t.mock.method(fsPromises, "readFile", async (path, options) => {
+  mockBuiltin(t, fsPromises, "readFile", async (path, options) => {
     const held = heldReads.get(path);
     if (!held) return original(path, options);
     held.started.resolve(options.signal);
     return held.release.promise;
   });
-  syncBuiltinESMExports();
   const deadline = new AbortController();
   const read = (path) => callEndpoint(daemon.descriptor, "readRef", { path }, {
     signal: deadline.signal,
@@ -314,11 +348,8 @@ test("only an accepted shutdown releases pending reference reads", { timeout: 50
     const settled = Promise.all([
       assert.rejects(next, { message: "BRIDGE_RELOADING" }),
       daemon.released,
-    ]).then(() => true);
-    assert.equal(await Promise.race([
-      settled,
-      delay(1000, false, { signal: deadline.signal }),
-    ]), true);
+    ]);
+    await waitForStep(settled, "the admitted read did not settle on reload", 1000);
     assert.equal(nextSignal.aborted, true);
     assert.equal(daemon.server.listening, false);
     assert.throws(() => daemon.journal.events(0), /database is not open/);
@@ -327,9 +358,6 @@ test("only an accepted shutdown releases pending reference reads", { timeout: 50
     deadline.abort();
     for (const { release } of heldReads.values()) release.resolve("fixture cleanup");
     await Promise.all(pendingReads);
-    mock.mock.restore();
-    syncBuiltinESMExports();
-    await daemon.close();
   }
 });
 
@@ -361,54 +389,47 @@ function startPartialRpc(daemon, token, method) {
     };
   });
   request.write(body.slice(0, 3));
-  return { request, received: received.promise, outcome, finish: () => request.end(body.slice(3)) };
+  return { request, received: received.promise, outcome };
 }
 
-test("bridge shutdown releases a connection with an incomplete RPC body", { timeout: 5000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-rpc-body-shutdown-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+test("bridge shutdown releases a connection with an incomplete RPC body", { timeout: 5000 }, async (t) => {
+  const home = fixtureDirectory("ab-rpc-body-shutdown-");
+  const daemon = await fixtureDaemon(t, home);
   const { request, received, outcome } = startPartialRpc(daemon, daemon.descriptor.token, "ping");
   const settled = Promise.all([outcome, daemon.released]);
   const cleanup = settled.catch(() => {});
-  const deadline = new AbortController();
+  t.after(() => cleanup);
   try {
     assert.equal((await received).incoming.complete, false);
     assert.deepEqual(await callEndpoint(daemon.descriptor, "shutdown", { preserve: true }), { ok: true });
-    const result = await Promise.race([
-      settled,
-      delay(1000, null, { signal: deadline.signal }),
-    ]);
-    assert.deepEqual(result?.[0], {
+    const result = await waitForStep(settled, "shutdown waited for the partial request body", 1000);
+    assert.deepEqual(result[0], {
       status: 400,
       connection: "close",
       data: { error: "BRIDGE_RELOADING" },
     });
     assert.equal(daemon.server.listening, false);
   } finally {
-    deadline.abort();
     request.destroy();
-    await daemon.close();
-    await cleanup;
   }
 });
 
-for (const terminal of ["done", "stopped", "stop journal failure"]) {
+for (const terminal of ["done", "stopped", "stop journal failure", "observer failure"]) {
   test(`credential revocation releases an incomplete scoped request on ${terminal}`, {
     timeout: 6000,
-  }, async () => {
-    const home = mkdtempSync(join(tmpdir(), "ab-rpc-body-revoked-"));
-    const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+  }, async (t) => {
+    const home = fixtureDirectory("ab-rpc-body-revoked-");
+    const daemon = await fixtureDaemon(t, home);
     const { engine, journal, descriptor } = daemon;
+    if (terminal === "observer failure")
+      engine.prependListener("collaborationTerminal", () => { throw new Error("fault before revocation"); });
     const collaboration = engine.create({ cwd: home, goal: "fixture" });
     const originalScope = { id: collaboration.id, epoch: collaboration.epoch };
-    const task = { task_id: "fixture-task", agent: "dsh" };
-    engine.record(collaboration, "task.queued", { to: "dsh", message_type: "request" }, task);
-    engine.record(collaboration, "task.completed", {}, task);
-    const [{ env }] = engine.mcpServers(collaboration, { to: "dsh", hop: 0, epoch: collaboration.epoch });
-    const token = env.find(({ name }) => name === "AGENTSBRIDGE_TOKEN").value;
-    const { request, received, outcome, finish } = startPartialRpc(daemon, token, "planBudget");
+    recordCompletedWork(engine, collaboration, { task_id: "fixture-task", agent: "dsh" });
+    const { token } = daemon.issueWorkerEndpoint(collaboration, { to: "dsh", hop: 0, epoch: collaboration.epoch });
+    const { request, received, outcome } = startPartialRpc(daemon, token, "planBudget");
     const cleanup = outcome.catch(() => {});
-    const wait = new AbortController();
+    t.after(() => cleanup);
     const append = journal.append;
     try {
       const { incoming, before } = await received;
@@ -427,31 +448,25 @@ for (const terminal of ["done", "stopped", "stop journal failure"]) {
         assert.equal(stopped.state, "stopped");
       }
       journal.append = append;
-      const early = await Promise.race([outcome, delay(1000, null, { signal: wait.signal })]);
-      if (!early) finish();
-      const response = early ?? await outcome;
+      const response = await waitForStep(outcome, "revocation should release the connection before parsing the body", 1000);
       assert.deepEqual(response, { status: 403, connection: "close", data: undefined });
-      assert.ok(early, "revocation should release the connection before parsing the body");
       for (const [name, listeners] of reading)
         assert.ok(listeners.every((listener) => !incoming.listeners(name).includes(listener)));
       await assert.rejects(callEndpoint({ url: descriptor.url, token }, "planBudget"), /HTTP 403/);
-      assert.throws(() => engine.mcpServers(originalScope, {
+      assert.throws(() => daemon.issueWorkerEndpoint(originalScope, {
         to: "dsh", hop: 0, epoch: originalScope.epoch,
       }), /COLLABORATION_BARRIER/);
       assert.equal((await callEndpoint(descriptor, "ping")).ok, true);
     } finally {
-      wait.abort();
       journal.append = append;
       request.destroy();
-      await daemon.close();
-      await cleanup;
     }
   });
 }
 
-test("disconnect releases an incomplete RPC body reader", { timeout: 5000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-rpc-body-disconnect-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
+test("disconnect releases an incomplete RPC body reader", { timeout: 5000 }, async (t) => {
+  const home = fixtureDirectory("ab-rpc-body-disconnect-");
+  const daemon = await fixtureDaemon(t, home);
   const { request, received, outcome } = startPartialRpc(daemon, daemon.descriptor.token, "ping");
   const disconnected = assert.rejects(outcome);
   try {
@@ -465,17 +480,12 @@ test("disconnect releases an incomplete RPC body reader", { timeout: 5000 }, asy
     assert.equal(existsSync(join(home, "bridge.log")), false);
   } finally {
     request.destroy();
-    await daemon.close();
   }
 });
 
-test("concurrent task waiters add no broadcast listeners and a disconnect releases its waiter", { timeout: 5000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-task-wait-rpc-"));
-  const daemon = await startDaemon({ home, engineOptions: { ui: async () => {} } });
-  const { engine } = daemon;
-  const collaboration = engine.create({ cwd: home, goal: "fixture" });
-  const task = { task_id: "fixture-task", agent: "dsh" };
-  engine.record(collaboration, "task.queued", { from: "codex", to: "dsh", body: "fixture" }, task);
+test("concurrent task waiters add no broadcast listeners and a disconnect releases its waiter", { timeout: 5000 }, async (t) => {
+  const home = fixtureDirectory("ab-task-wait-rpc-");
+  const { daemon, engine, collaboration, task } = await queuedRpcTask(t, home);
   const listenerCount = engine.listenerCount("event");
   const waiters = Array.from({ length: 12 }, () => engine.wait(task.task_id, 10000));
   const registration = Promise.withResolvers();
@@ -505,6 +515,152 @@ test("concurrent task waiters add no broadcast listeners and a disconnect releas
     caller.abort();
     if (engine.check(task.task_id).state === "queued")
       engine.record(collaboration, "task.cancelled", { reason: "fixture cleanup" }, task);
-    await daemon.close();
   }
+});
+
+test("unstructured RPC failures yield a bounded public error and preserve the audit cause", async () => {
+  const invalid = Object.create(null);
+  const broken = { get message() { throw new Error("private diagnostic"); } };
+  const proxy = Proxy.revocable({}, {});
+  proxy.revoke();
+  for (const reason of [null, undefined, "private string", invalid, { private: true }, broken, proxy.proxy]) {
+    let audited;
+    const { response } = await handle([Buffer.from('{"method":"fixture"}')], {
+      rpc: async () => { throw reason; },
+      audit: (error) => { audited = error; },
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, { error: "RPC_FAILED" });
+    assert.ok(audited instanceof Error);
+    assert.equal(audited.cause, reason);
+  }
+});
+
+test("RPC retains existing error messages and cancellation during intake never calls the dispatcher", async () => {
+  for (const failure of [new Error("fixture denied"), { message: "fixture denied" }]) {
+    const { response, errors } = await handle([Buffer.from('{"method":"fixture"}')], {
+      rpc() { throw failure; },
+    });
+    assert.deepEqual(response.body, { error: "fixture denied" });
+    assert.deepEqual(errors, ["fixture denied"]);
+  }
+  const shutdown = new AbortController();
+  shutdown.abort(null);
+  let dispatched = false;
+  const { response } = await handle([], {
+    shutdownSignal: shutdown.signal,
+    rpc() { dispatched = true; },
+  });
+  assert.equal(dispatched, false);
+  assert.equal(response.headers.Connection, "close");
+  assert.deepEqual(response.body, { error: "RPC_FAILED" });
+});
+
+test("a failed audit cannot replace or mutate an RPC error", async (t) => {
+  const fallback = t.mock.method(console, "error", () => {});
+  for (const audit of [
+    () => { throw new Error("audit failure"); },
+    async (error) => { error.message = "diagnostic only"; throw new Error("async failure"); },
+  ]) {
+    const { response } = await handle([Buffer.from('{"method":"fixture"}')], {
+      rpc() { throw new Error("public failure"); }, audit,
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, { error: "public failure" });
+  }
+  await Promise.resolve();
+  assert.equal(fallback.mock.callCount(), 2);
+});
+
+test("a diagnostic getter is read once before publishing and auditing an RPC failure", async () => {
+  let reads = 0;
+  const reason = Object.defineProperty(new Error(), "message", {
+    get() {
+      if (++reads !== 1) throw new Error("message already consumed");
+      return "captured";
+    },
+  });
+  const { response, errors } = await handle([Buffer.from('{"method":"fixture"}')], {
+    rpc() { throw reason; },
+  });
+  assert.deepEqual(response.body, { error: "captured" });
+  assert.deepEqual(errors, ["captured"]);
+  assert.equal(reads, 1);
+});
+
+test("HTTP validates the request envelope before invoking an operation", async () => {
+  let calls = 0;
+  const rpc = () => { calls++; };
+  for (const request of [null, 7, true, [], {}, { method: ["ping"] }, { method: { toString: "status" } }]) {
+    const { response, errors } = await handle([Buffer.from(JSON.stringify(request))], { rpc });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, { error: "INVALID_RPC_REQUEST" });
+    assert.deepEqual(errors, ["INVALID_RPC_REQUEST"]);
+  }
+  for (const params of [false, true, 0, 1, "", "task", [], ["body"]]) {
+    const request = JSON.stringify({ method: "fixture", params });
+    const { response, errors } = await handle([Buffer.from(request)], { rpc });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, { error: "INVALID_RPC_PARAMS" });
+    assert.deepEqual(errors, ["INVALID_RPC_PARAMS"]);
+  }
+  assert.equal(calls, 0);
+});
+
+test("absent or null parameters keep their empty-object semantics", async () => {
+  for (const params of [undefined, null, {}, { task_id: 73, nested: [1, 2] }]) {
+    const input = JSON.stringify({ method: "fixture", params });
+    const { response } = await handle([Buffer.from(input)]);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.result.params, params ?? {});
+  }
+});
+
+test("a malformed parameter container cannot invoke a scoped action or poison the next request", async (t) => {
+  const home = fixtureDirectory("ab-rpc-envelope-");
+  const daemon = await fixtureDaemon(t, home);
+  const c = daemon.engine.create({ cwd: home, goal: "Local requests" });
+  const worker = daemon.issueWorkerEndpoint(c, { to: "kimi", hop: 0, epoch: c.epoch });
+  const cursor = daemon.journal.lastSeq;
+  await assert.rejects(callEndpoint(worker, "progress", []), /INVALID_RPC_PARAMS/);
+  await assert.rejects(callEndpoint(daemon.descriptor, ["ping"], {}), /INVALID_RPC_REQUEST/);
+  assert.equal(daemon.journal.lastSeq, cursor);
+  assert.equal((await callEndpoint(worker, "ping", null)).ok, true);
+  await assert.rejects(callEndpoint(worker, "stop", {}), /CONTROL_REQUIRES_USER_TOKEN/);
+  assert.equal(c.state, "active");
+});
+
+test("RPC success always contains a result, including falsy values", async (t) => {
+  const request = Buffer.from('{"method":"ping"}');
+  let body;
+  const local = { url: "http://127.0.0.1", token: "fixture" };
+  t.mock.method(globalThis, "fetch", async () => new Response(body));
+  for (const value of [null, 0, "", false, [], {}, { record: "中" }]) {
+    const { response } = await handle([request], { rpc: () => value });
+    assert.equal(response.status, 200);
+    body = JSON.stringify(response.body);
+    assert.deepEqual(await callEndpoint(local, "ping"), value);
+  }
+  for (const value of [undefined, () => {}, { toJSON: () => undefined }]) {
+    const { response, errors } = await handle([request], { rpc: () => value });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, { error: "INVALID_RPC_RESPONSE" });
+    assert.deepEqual(errors, ["INVALID_RPC_RESPONSE"]);
+  }
+});
+
+test("the RPC client rejects missing results without echoing malformed diagnostics", async (t) => {
+  let status = 200, body;
+  const local = { url: "http://127.0.0.1", token: "fixture" };
+  t.mock.method(globalThis, "fetch", async () => new Response(body, { status }));
+  for (body of ["{}", "null", "false", '"text"', "[]", "", "private", '{"error":null}',
+    '{"error":{"message":"private"},"result":42}', '{"error":["private"]}', '{"error":false,"result":{}}'])
+    await assert.rejects(callEndpoint(local, "ping"), { message: "INVALID_RPC_RESPONSE" });
+
+  body = '{"error":"BRIDGE_RELOADING","result":123}';
+  for (status of [200, 400])
+    await assert.rejects(callEndpoint(local, "ping"), { message: "BRIDGE_RELOADING" });
+  status = 403;
+  for (body of ["", "not-JSON", "null", '{"error":["private"]}', '{"result":"not authorized"}'])
+    await assert.rejects(callEndpoint(local, "ping"), { message: "HTTP 403" });
 });

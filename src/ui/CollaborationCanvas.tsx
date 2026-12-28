@@ -1,11 +1,13 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { taskById, taskInFlight } from "../bridge/task-events.mjs";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { taskForEvent, taskInFlight } from "../bridge/task-events.mjs";
+import type { DescribeAgent } from "./avatar-state.ts";
+import type { Collaboration, GraphNode, Message } from "./note-model";
+import { recentArrivalLimit } from "./arrivals";
 import { AgentAvatar } from "./AgentAvatar";
-import { placeMessageChips } from "./chip-layout.mjs";
+import { layoutGraph } from "./graph-layout.ts";
 import { MessageChip } from "./MessageViews";
-import { messageGraph, names, positions } from "./model.mjs";
 import { motion, reducedMotion } from "./motion";
-import { edgeGeometry } from "./presentation";
+import { agentName, emptyGraphText, hasMessageRoute, messageGraph } from "./presentation";
 
 function Arrival() {
   const echo = useRef<HTMLSpanElement>(null);
@@ -25,31 +27,24 @@ function Arrival() {
 }
 
 type CanvasOptions = {
-  collaboration: any;
-  messages: any[];
-  icons: Record<string, string>;
+  collaboration: Collaboration;
+  messages: readonly Message[];
   terminal: boolean;
   leadingAgent?: string;
-  openMessage: string | null;
+  openMessageSeq: Message["seq"] | null;
   fresh: (id: string) => boolean;
-  describeAgent: (participant: any) => {
-    actionText: string | null;
-    state: string;
-    status: string;
-    pulse?: { key: string; type: string; age: number };
-  };
-  onToggleMessage: (id: string) => void;
-  onMessageDetails: (message: any) => void;
-  onAgentDetails: (participant: any) => void;
+  describeAgent: DescribeAgent;
+  onToggleMessage: (seq: Message["seq"]) => void;
+  onMessageDetails: (message: Message) => void;
+  onAgentDetails: (participant: GraphNode) => void;
 };
 
 export function CollaborationCanvas({
   collaboration: c,
   messages,
-  icons,
   terminal,
   leadingAgent,
-  openMessage,
+  openMessageSeq,
   fresh,
   describeAgent,
   onToggleMessage,
@@ -68,54 +63,22 @@ export function CollaborationCanvas({
       );
     const style = getComputedStyle(graphStage);
     updateSize(parseFloat(style.width) || 0, parseFloat(style.height) || 0);
-    const observer = new ResizeObserver(([{ contentRect }]) => {
-      updateSize(contentRect.width, contentRect.height);
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) updateSize(entry.contentRect.width, entry.contentRect.height);
     });
     observer.observe(graphStage);
     return () => observer.disconnect();
   }, [graphStage]);
-  const { nodes, pairs } = useMemo(() => {
-    return messageGraph(c?.participants || {}, messages);
-  }, [c?.participants, messages]);
-  const coords = positions(nodes.length);
-  const centers = new Map<string, { x: number; y: number }>(
-    nodes.map((p: any, i: number) => [
-      p.agent,
-      {
-        x: (coords[i].x * graphSize.width) / 100,
-        y: (coords[i].y * graphSize.height) / 100 - 24,
-      },
-    ]),
-  );
-  const edges =
-    graphSize.width && graphSize.height
-      ? [...pairs.values()].map((m: any) => {
-          const a = centers.get(m.from)!;
-          const b = centers.get(m.to)!;
-          return {
-            m,
-            kind: m.type === "result" ? "receipt" : "request",
-            ...edgeGeometry(a, b, pairs.has(`${m.to}:${m.from}`)),
-          };
-        })
-      : [];
-  const bubbleEdges = edges.slice(-6);
-  if (openMessage && !bubbleEdges.some(({ m }) => m.id === openMessage)) {
-    const message = messages.find((m: any) => m.id === openMessage);
-    const related =
-      message &&
-      edges.find(({ m }) => m.from === message.from && m.to === message.to);
-    if (related) {
-      const index = bubbleEdges.indexOf(related);
-      bubbleEdges.splice(index < 0 ? 0 : index, 1, { ...related, m: message });
-    }
-  }
+  const graph = useMemo(() => messageGraph(c.participants, messages), [c.participants, messages]);
+  const { nodes, centers, edges, chips } = useMemo(() => {
+    const open = openMessageSeq === null ? undefined : messages.find((m) => m.seq === openMessageSeq);
+    return layoutGraph(graph, graphSize, open);
+  }, [graph, graphSize, messages, openMessageSeq]);
   const incoming = new Map(
-    (edges.length ? messages.slice(-64) : [])
-      .filter((m: any) => fresh(m.id) && pairs.has(`${m.from}:${m.to}`))
-      .map((m: any) => [m.to, m]),
+    (edges.length ? messages.slice(-recentArrivalLimit) : [])
+      .filter((m) => fresh(m.id) && hasMessageRoute(m) && graph.hasRoute(m.from, m.to))
+      .map((m) => [m.to, m]),
   );
-  const chips = placeMessageChips(bubbleEdges, centers.values(), graphSize);
   return (
     <section
       key={c.id}
@@ -124,7 +87,7 @@ export function CollaborationCanvas({
     >
       <div className="graph-viewport">
         <div className="graph-stage" ref={setGraphStage}>
-          {!nodes.length && <p className="graph-empty">等待派发第一条任务</p>}
+          {!nodes.length && <p className="graph-empty">{emptyGraphText(c)}</p>}
           <svg className="connections" aria-hidden="true">
             <defs>
               {["request", "receipt"].map((kind) => (
@@ -146,11 +109,11 @@ export function CollaborationCanvas({
             </defs>
             {edges.map(({ m, kind, path }) => (
               <g
-                key={m.id}
+                key={m.seq}
                 className={`graph-edge ${kind}`}
                 data-fresh={fresh(m.id)}
                 data-active={
-                  !terminal && taskInFlight(taskById(c.tasks, m.task_id))
+                  !terminal && taskInFlight(taskForEvent(c.tasks, m))
                 }
               >
                 <path
@@ -163,37 +126,32 @@ export function CollaborationCanvas({
           </svg>
           {chips.map(({ m, x, y }) => (
             <MessageChip
-              key={m.id}
+              key={m.seq}
               message={m}
               x={x}
               y={y}
               stage={graphSize}
-              open={openMessage === m.id}
-              onToggle={() => onToggleMessage(m.id)}
+              open={openMessageSeq === m.seq}
+              onToggle={() => onToggleMessage(m.seq)}
               onDetails={() => onMessageDetails(m)}
             />
           ))}
-          {nodes.map((p: any, i: number) => {
-            const pos = coords[i],
-              { actionText, state, status, pulse } = describeAgent(p),
-              incomingMessage = incoming.get(p.agent);
+          {nodes.map(({ participant: p, center, style }, i) => {
+            const { actionText, state, status, pulse } = describeAgent(p);
+            const incomingMessage = incoming.get(p.agent);
             const peerCenter =
               state === "waiting" &&
-              centers.get(c.review?.reviewer || c.reviewer);
-            const ownCenter = centers.get(p.agent);
+              centers.get(c.review?.reviewer || c.reviewer || "");
             return (
               <div
                 key={p.agent}
                 className={`agent-node ${p.agent} agent-${p.agent} ${p.external ? "external" : ""}`}
                 data-agent-state={state}
-                style={{
-                  left: `${pos.x}%`,
-                  top: `calc(${pos.y}% - 24px)`,
-                }}
+                style={style}
               >
                 <button
                   className="node-disc"
-                  aria-label={`查看 ${names[p.agent]} 动态`}
+                  aria-label={`查看 ${agentName(p.agent)} 动态`}
                   title={actionText ? `${status} · ${actionText}` : status}
                   data-shared-agent={
                     p.agent === leadingAgent ? p.agent : undefined
@@ -202,22 +160,21 @@ export function CollaborationCanvas({
                 >
                   <AgentAvatar
                     agent={p.agent}
-                    icons={icons}
                     size="large"
                     state={state}
                     pulse={pulse}
                     phase={i}
                     facing={
-                      peerCenter && ownCenter
-                        ? peerCenter.x < ownCenter.x
+                      peerCenter
+                        ? peerCenter.x < center.x
                           ? "left"
                           : "right"
                         : undefined
                     }
                   />
-                  {incomingMessage && <Arrival key={incomingMessage.id} />}
+                  {incomingMessage && <Arrival key={incomingMessage.seq} />}
                 </button>
-                <strong>{names[p.agent]}</strong>
+                <strong>{agentName(p.agent)}</strong>
                 <span
                   className={`agent-status ${state === "stopped" ? state : p.state}`}
                   title={status}

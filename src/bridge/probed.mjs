@@ -1,20 +1,33 @@
+import { isWorkerKind } from "./agents.mjs";
+import { setWithFifoLimit } from "./fifo-map.mjs";
+import { readFilePrefix } from "./artifact-files.mjs";
+import { isErrorInstance, isMissingPath, withSyncCleanup } from "./system-errors.mjs";
+import { applicationAssets } from "./runtime-descriptor.mjs";
+import { unavailableCliError } from "./discover.mjs";
+import { isJsonObject } from "./json-object.mjs";
 import {
   readFileSync,
   statSync,
   fstatSync,
   openSync,
-  readSync,
   closeSync,
 } from "node:fs";
 import { join, dirname, isAbsolute, parse, resolve } from "node:path";
 import { createHash } from "node:crypto";
+/**
+ * @typedef {import("./discover.mjs").CliSpec} CliSpec
+ * @typedef {{ path: string, revision: string }} CliFile
+ * @typedef {{ verified: true, fingerprint: string } & Record<string, unknown>} VerificationClaim
+ */
+
+/** @type {Map<string, {signature: string, fingerprint: string}>} */
 const cache = new Map();
 const maxCachedEntries = 32;
 
-function missingFile(error) {
-  return error.code === "ENOENT" || error.code === "ENOTDIR";
-}
-
+/**
+ * @param {string} path
+ * @param {import("node:fs").BigIntStats} [stat]
+ */
 function fileRevision(
   path,
   stat = statSync(path, { bigint: true, throwIfNoEntry: false }),
@@ -25,6 +38,7 @@ function fileRevision(
   );
 }
 
+/** @param {string} entry */
 function enclosingPackage(entry) {
   let dir = dirname(entry);
   for (let i = 0; i < 4 && dir !== parse(dir).root; i++, dir = dirname(dir)) {
@@ -35,6 +49,25 @@ function enclosingPackage(entry) {
   return null;
 }
 
+// Use the same enclosing package as the fingerprint. A workspace manifest
+// surrounding a custom launcher is not evidence of the SDK it uses.
+/**
+ * @param {string} entry
+ * @param {string} expectedName
+ */
+export function cliPackageRoot(entry, expectedName) {
+  try {
+    const pkg = enclosingPackage(entry);
+    if (!pkg) return null;
+    const manifest = JSON.parse(readFileSync(pkg.path, "utf8"));
+    return manifest?.name === expectedName ? dirname(pkg.path) : null;
+  } catch (error) {
+    if (isMissingPath(error) || isErrorInstance(error, SyntaxError)) return null;
+    throw error;
+  }
+}
+
+/** @param {string} entry */
 function cliEntryFiles(entry) {
   const revision = fileRevision(entry);
   if (!revision) return null;
@@ -44,10 +77,12 @@ function cliEntryFiles(entry) {
   return files;
 }
 
+/** @param {CliFile[]} files */
 function revisions(files) {
   return files.map(({ revision }) => revision);
 }
 
+/** @param {CliSpec} spec */
 export function cliInstallationRevision(spec, cwd = process.cwd()) {
   const { command, args } = spec;
   // A relative command may be looked up by the process launcher.
@@ -71,6 +106,7 @@ export function cliInstallationRevision(spec, cwd = process.cwd()) {
   }
 }
 
+/** @param {CliSpec} spec */
 export function cliFingerprint(spec) {
   const entry = spec.args?.[0] || spec.command;
   if (!entry) return null;
@@ -85,68 +121,105 @@ export function cliFingerprint(spec) {
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     for (const { path, revision: expected } of files) {
       const fd = openSync(path, "r");
-      try {
-        if (fileRevision(path, fstatSync(fd, { bigint: true })) !== expected)
-          return null;
-        let size;
-        while ((size = readSync(fd, buffer, 0, buffer.length, null)) > 0)
-          hash.update(buffer.subarray(0, size));
-        if (fileRevision(path, fstatSync(fd, { bigint: true })) !== expected)
-          return null;
-      } finally {
-        closeSync(fd);
-      }
+      const stable = withSyncCleanup(() => {
+        const opened = fstatSync(fd, { bigint: true });
+        if (fileRevision(path, opened) !== expected || !opened.isFile()) return false;
+        return readFilePrefix(fd, Number(opened.size), buffer, chunk => { hash.update(chunk); }) &&
+          fileRevision(path, fstatSync(fd, { bigint: true })) === expected;
+      }, () => { closeSync(fd); });
+      if (!stable) return null;
     }
     // An update during the read invalidates the result, including a new enclosing manifest.
     const current = cliEntryFiles(entry);
     if (!current || JSON.stringify(revisions(current)) !== signature)
       return null;
     const fingerprint = hash.digest("hex");
-    cache.set(entry, { signature, fingerprint });
-    if (cache.size > maxCachedEntries) cache.delete(cache.keys().next().value);
+    setWithFifoLimit(cache, entry, { signature, fingerprint }, maxCachedEntries);
     return fingerprint;
   } catch (error) {
-    if (missingFile(error)) return null;
+    if (isMissingPath(error)) return null;
     throw error;
   }
 }
 
+/** @param {string} kind */
+export function changedCliError(kind) {
+  return new Error(`CLI_CHANGED_DURING_PROBE: ${kind}`);
+}
+
+/**
+ * @param {string} kind
+ * @param {CliSpec | undefined} spec
+ */
 export function beginCliProbe(kind, spec) {
-  if (!spec?.available) throw new Error(`CLI_NOT_INSTALLED: ${kind}`);
+  if (spec?.available !== true) throw unavailableCliError(kind);
   const fingerprint = cliFingerprint(spec);
   if (!fingerprint)
     throw new Error(`CLI_PROBE_FINGERPRINT_UNAVAILABLE: ${kind}`);
   return () => {
     if (cliFingerprint(spec) !== fingerprint)
-      throw new Error(`CLI_CHANGED_DURING_PROBE: ${kind}`);
+      throw changedCliError(kind);
     return fingerprint;
   };
 }
 
+/** @param {string} root */
 export function cliCapabilitiesPath(root) {
-  return join(root, "assets", "cli-capabilities.json");
+  return join(root, "assets", applicationAssets.cliCapabilities);
 }
 
-export function readCliCapabilities(root) {
+/**
+ * @param {string} root
+ * @param {{forUpdate?: boolean}} [options]
+ * @returns {({agents?: Record<string, unknown>} & Record<string, unknown>) | null}
+ */
+export function readCliCapabilities(root, { forUpdate = false } = {}) {
   try {
-    return JSON.parse(readFileSync(cliCapabilitiesPath(root), "utf8"));
+    /** @type {unknown} */
+    const manifest = JSON.parse(readFileSync(cliCapabilitiesPath(root), "utf8"));
+    // An invalid shape grants no capability. A writer must also distinguish
+    // this case from a missing file so it never overwrites existing evidence.
+    if (!isJsonObject(manifest) || ("agents" in manifest && !isJsonObject(manifest.agents))) {
+      if (forUpdate) throw new Error("INVALID_CLI_CAPABILITY_MANIFEST");
+      return null;
+    }
+    return manifest;
   } catch (error) {
-    if (missingFile(error)) return null;
+    if (isMissingPath(error)) return null;
     throw error;
   }
 }
 
+// Legacy records can lack a timestamp. A claim still needs a literal true
+// and a fingerprint, and launch must independently match the current CLI.
+/**
+ * @param {unknown} item
+ * @returns {item is VerificationClaim}
+ */
+export function hasVerificationClaim(item) {
+  return isJsonObject(item) && Object.hasOwn(item, "verified") && item.verified === true &&
+    Object.hasOwn(item, "fingerprint") && typeof item.fingerprint === "string" && item.fingerprint.trim().length > 0;
+}
+
+/**
+ * @param {string} root
+ * @param {string} kind
+ * @param {CliSpec} spec
+ */
 export function verifiedCapabilities(root, kind, spec) {
-  let item = readCliCapabilities(root)?.agents?.[kind];
-  if (!item) {
-    if (!/^[a-z]+$/.test(kind)) return null;
+  if (!isWorkerKind(kind)) return null;
+  const agents = readCliCapabilities(root)?.agents;
+  let item = agents?.[kind];
+  // A modern record, even an explicit rejection, supersedes a v1 proof.
+  // Older clients used one file per installation. Never write that format.
+  if (!agents || !Object.hasOwn(agents, kind)) {
     try {
       item = JSON.parse(readFileSync(join(root, "cli-verifications", kind + ".json"), "utf8"));
     } catch (error) {
-      if (missingFile(error) || error instanceof SyntaxError) return null;
+      if (isMissingPath(error) || error instanceof SyntaxError) return null;
       throw error;
     }
   }
-  if (!item?.verified || typeof item.fingerprint !== "string") return null;
+  if (!hasVerificationClaim(item)) return null;
   return cliFingerprint(spec) === item.fingerprint ? item : null;
 }

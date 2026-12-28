@@ -1,35 +1,10 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
+import { note, windowFixture } from "./fixtures/native-window.mjs";
 import { createWindowGeometry, windowBoundsMatch } from "../src/desktop/window-geometry.mjs";
 
-const note = { x: 24, y: 20, width: 524, height: 502 };
 const floater = { x: 228, y: 20, width: 320, height: 64 };
-
-function windowFixture(settle = (target) => target) {
-  let bounds = note;
-  const targets = [];
-  const state = { resizable: true, destroyed: false, minimized: false, minimum: [420, 480], maximum: [0, 0] };
-  return Object.assign(new EventEmitter(), {
-    targets,
-    state,
-    isDestroyed: () => state.destroyed,
-    isMinimized: () => state.minimized,
-    isVisible: () => !state.minimized,
-    isResizable: () => state.resizable,
-    getMinimumSize: () => state.minimum,
-    getMaximumSize: () => state.maximum,
-    getBounds: () => bounds,
-    setBounds(target) {
-      targets.push(target);
-      bounds = settle(target, targets.length) ?? bounds;
-    },
-    setResizable: (value) => { state.resizable = value; },
-    setMinimumSize: (...minimum) => { state.minimum = minimum; },
-    setMaximumSize: (...maximum) => { state.maximum = maximum; },
-  });
-}
 
 test("native geometry confirms an ordinary resize with one write and accepts DIP rounding", async () => {
   const rounded = { ...floater, height: floater.height + 1 };
@@ -220,6 +195,8 @@ test("rollback is accepted in its own revision before a later hide", async () =>
   const geometry = createWindowGeometry(window, null, { shaping: false });
   const isResizable = window.isResizable;
   window.isResizable = () => {
+    // Schedule one hide from the first read, independent of later confirmation reads.
+    window.isResizable = isResizable;
     queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
       geometry.suspend();
       writes.push("hide");
@@ -403,4 +380,165 @@ test("shape rollback does not confirm a write interrupted by another revision", 
   assert.deepEqual(geometry.refreshShape("floater"), { confirmed: false, restored: false, error: failure });
   assert.deepEqual(geometry.refreshShape("floater"), { confirmed: true });
   assert.equal(writes, 4);
+});
+
+test("native rounding never feeds back into the next requested note size", async () => {
+  const target = { ...note, x: 217 };
+  const window = windowFixture((b) => ({ ...b, width: b.width + 1, height: b.height - 1 }));
+  const geometry = createWindowGeometry(window, null, { shaping: false });
+  let saved = target;
+  for (let i = 0; i < 28; i++) {
+    const result = await geometry.apply(saved, {
+      mode: "note",
+      onConfirmed(actual) {
+        assert.deepEqual(actual, { ...target, width: target.width + 1, height: target.height - 1 });
+        saved = geometry.notePreference(actual);
+      },
+    });
+    assert.equal(result.confirmed, true);
+    assert.deepEqual(saved, target);
+    assert.deepEqual(geometry.notePreference(window.getBounds()), target);
+    assert.equal((await geometry.apply(floater, { mode: "floater" })).confirmed, true);
+  }
+  assert.equal(window.targets.length, 56);
+});
+
+test("startup restores a saved note once and respects independent user moves and resizes", () => {
+  const requested = { ...note, x: 217, width: 520, height: 500 };
+  const window = windowFixture((b) => ({ ...b, width: b.width + 1, height: b.height + 1 }));
+  const geometry = createWindowGeometry(window, null, { shaping: false, initialBounds: requested });
+  assert.deepEqual(window.targets, [requested]);
+  const actual = window.getBounds();
+  assert.deepEqual(geometry.notePreference(actual), requested);
+  const moved = { ...actual, x: actual.x + 1, y: 100 };
+  assert.deepEqual(geometry.notePreference(moved), { ...requested, x: moved.x, y: moved.y });
+  const resized = { ...moved, width: 633 };
+  assert.deepEqual(geometry.notePreference(resized), { ...resized, height: requested.height });
+  assert.deepEqual(geometry.notePreference(moved), { ...moved, height: requested.height });
+  assert.deepEqual(window.targets, [requested]);
+});
+
+test("an unconfirmed startup size cannot masquerade as a user preference", () => {
+  for (const settle of [() => null, () => { throw new Error("unavailable"); }]) {
+    const window = windowFixture(settle);
+    const target = { ...note, width: 700 };
+    const geometry = createWindowGeometry(window, null, { shaping: false, initialBounds: target });
+    assert.deepEqual(geometry.notePreference(window.getBounds()), note);
+    assert.equal(geometry.available, true);
+    assert.equal(window.targets.length, 1);
+  }
+});
+
+test("repeated rollbacks keep the last confirmed note request across native rounding", async () => {
+  const window = windowFixture((target) => {
+    if (target.width === floater.width) throw new Error("native resize failed");
+    return { ...target, width: target.width + 1 };
+  });
+  const geometry = createWindowGeometry(window, null, { shaping: false });
+  await geometry.apply(note, { mode: "note" });
+  const actual = window.getBounds();
+  assert.equal(actual.width, note.width + 1);
+  for (let i = 0; i < 8; i++) {
+    const result = await geometry.apply(floater, {
+      mode: "floater", rollback: { mode: "note", bounds: window.getBounds() },
+    });
+    assert.equal(result.confirmed, false);
+    assert.equal(result.restored, true);
+    assert.deepEqual(window.getBounds(), actual);
+    assert.deepEqual(geometry.notePreference(window.getBounds()), note);
+  }
+});
+
+for (const change of ["bounds", "minimum", "maximum", "resizable", "readback error"]) {
+  test(`the final window confirmation detects late ${change} after native clipping`, async () => {
+    const window = windowFixture();
+    const screen = { getDisplayMatching: () => ({ scaleFactor: 1 }) };
+    const geometry = createWindowGeometry(window, screen, { shaping: true });
+    const failure = new Error("late native readback failed");
+    const readMinimum = window.getMinimumSize;
+    const publications = [];
+    window.setShape = (rectangles) => {
+      if (!rectangles.length) return;
+      queueMicrotask(() => {
+        if (change === "bounds") window.setBounds({ ...floater, x: floater.x + 3 });
+        if (change === "minimum") window.setMinimumSize(300, 100);
+        if (change === "maximum") window.setMaximumSize(500, 100);
+        if (change === "resizable") window.setResizable(true);
+        if (change === "readback error")
+          window.getMinimumSize = () => {
+            window.getMinimumSize = readMinimum;
+            throw failure;
+          };
+      });
+    };
+    const result = await geometry.apply(floater, {
+      mode: "floater",
+      rollback: { bounds: note, mode: "note" },
+      onConfirmed: () => publications.push("target"),
+      onRestored: (...args) => {
+      assert.deepEqual(args, []);
+      publications.push("restored");
+    },
+    });
+    assert.equal(result.confirmed, false);
+    assert.equal(result.restored, true);
+    if (change === "readback error") assert.equal(result.error, failure);
+    assert.deepEqual(publications, ["restored"]);
+    assert.deepEqual(window.getBounds(), note);
+  });
+}
+
+test("rollback checks the final native state before reporting recovery", async () => {
+  const window = windowFixture((target) => {
+    if (target === note) throw new Error("resize denied");
+    return target;
+  });
+  const screen = { getDisplayMatching: () => ({ scaleFactor: 1 }) };
+  const geometry = createWindowGeometry(window, screen, { shaping: true });
+  window.setShape = (rectangles) => {
+    if (rectangles.length) queueMicrotask(() => window.setMaximumSize(0, 0));
+  };
+  const result = await geometry.apply(note, {
+    mode: "note",
+    rollback: { mode: "floater", bounds: floater },
+    onRestored: () => assert.fail("a rollback with lost limits was published"),
+  });
+  assert.equal(result.confirmed, false);
+  assert.equal(result.restored, false);
+  assert.equal(result.error.message, "resize denied");
+});
+
+test("a publication error cannot trigger native rollback after final confirmation", async () => {
+  const window = windowFixture();
+  const geometry = createWindowGeometry(window, null, { shaping: false });
+  const fault = new Error("failed to publish");
+  await assert.rejects(geometry.apply(floater, {
+    mode: "floater", rollback: { bounds: note, mode: "note" },
+    onConfirmed: () => { throw fault; },
+  }), (error) => error === fault);
+  assert.deepEqual(window.targets, [floater]);
+});
+
+test("a rollback snapshot owns its native limits across later in-place changes", async () => {
+  const window = windowFixture();
+  const geometry = createWindowGeometry(window, null, { shaping: false });
+  const limits = geometry.captureLimits();
+  window.state.minimum[0] = 100;
+  window.state.maximum[1] = 720;
+  window.state.resizable = false;
+  assert.deepEqual(limits, { minimum: [420, 480], maximum: [0, 0], resizable: true });
+  assert.throws(() => { limits.minimum[0] = 3; }, TypeError);
+  assert.throws(() => { limits.resizable = false; }, TypeError);
+  await geometry.apply(note, { mode: "note", limits });
+  assert.deepEqual(geometry.captureLimits(), limits);
+});
+
+test("an incomplete native size pair is rejected before becoming a rollback target", () => {
+  const window = windowFixture();
+  const geometry = createWindowGeometry(window, null, { shaping: false });
+  for (const value of [[], [1], [0, 1, 2], [10, undefined], [0, Infinity]]) {
+    window.state.maximum = value;
+    assert.throws(() => geometry.captureLimits(), /WINDOW_SIZE_LIMIT_INVALID/);
+  }
+  assert.deepEqual(window.targets, []);
 });

@@ -1,164 +1,44 @@
-import React, { useRef, useState } from "react";
+import type { useCollaborationFeed } from "./use-collaboration-feed";
+import type React from "react";
+import type { DesktopActions } from "./use-desktop-actions";
 import { Icon } from "./Icon";
-import { TimelineMessage } from "./MessageViews";
-import { createDetailReads } from "./detail-content.mjs";
-import { contentReferenceKey, messageContentReference, readContentReference, type ReferenceRead } from "./content-references.mjs";
-import { names } from "./model.mjs";
-import { fileName } from "./presentation";
-import { artifactAccepted } from "../bridge/artifact-events.mjs";
-import { desktopRequests, replayMissingReference } from "../desktop/request-contract.mjs";
+import { messageBodyText, referenceView } from "./content-references.ts";
+import { RoundTimeline } from "./MessageViews";
+import type { DetailSelection, useDetailPanel } from "./use-detail-panel";
+import type { RecordedArtifact } from "../projection";
+import {
+  roundScope, type Collaboration, type CollaborationView, type GraphNode, type NoteModel,
+} from "./note-model";
+import { canDispatchEpoch } from "../bridge/completion.mjs";
+import { artifactCards, deliveryStatus, artifactRowKey, deliveryPresentation, handoffVersions, type ArtifactCard, type DeliveryGroup } from "./delivery-presentation";
+import { commandAttempt, commandStatus } from "./command-presentation";
+import { agentName, messageRouteLabel, journalText, journalTimestamp, messagePageControls, type messageHistory } from "./presentation";
+import { commandKey } from "../bridge/command-events.mjs";
+import { desktopRequests } from "../desktop/request-contract.mjs";
 
-const api = window.bridge;
-
-type Action = (operation: () => Promise<any>) => Promise<unknown>;
-type Reference = { path?: string; sha256?: string };
-type Selection =
-  | { kind: "timeline"; value?: undefined }
-  | { kind: "message" | "artifact" | "handoff" | "agent"; value: any };
-
-function selectedReference(selection: Selection | null): Reference | undefined {
-  const ref = selection?.kind === "message" ? messageContentReference(selection.value)
-    : selection?.kind === "handoff" ? selection.value
-    : undefined;
-  return ref?.path ? ref : undefined;
-}
-
-export function useDetailPanel() {
-  const reads = useRef<ReturnType<typeof createDetailReads> | null>(null);
-  reads.current ??= createDetailReads();
-  const reader = reads.current;
-  const [values, setValues] = useState<Map<string, ReferenceRead>>(() => new Map());
-  const [selected, setSelected] = useState<Selection | null>(null);
-
-  async function read(ref: Reference | undefined) {
-    if (!ref?.path) return;
-    await reader.read(ref, readContentReference, (key, state) =>
-      setValues((previous) => {
-        const next = new Map(previous);
-        next.set(key, state);
-        return next;
-      }));
-  }
-
-  return {
-    selected,
-    select(next: Selection | null) {
-      reader.clear();
-      if (next) setValues(new Map());
-      setSelected(next);
-      void read(selectedReference(next));
-    },
-    reset() {
-      reader.clear();
-      setValues(new Map());
-      setSelected(null);
-    },
-    result(ref: Reference | undefined) {
-      const key = contentReferenceKey(ref);
-      return key === null ? undefined : values.get(key);
-    },
-    read,
-  };
-}
-
-type Props = {
-  panel: Selection;
-  visible: boolean;
+type Props = Pick<React.ComponentProps<typeof RoundTimeline>, "isFresh" | "cue"> & {
   alert: React.ReactNode;
-  collaboration: any;
-  model: { collaborations: Record<string, any>; messages: any[]; latestMessageBefore?: number };
-  messages: any[];
-  commands: any[];
-  artifacts: any[];
-  terminal: boolean;
-  meta: {
-    replay: boolean;
-    icons: Record<string, string>;
-    history?: { has_older?: boolean; can_newer?: boolean; before?: number };
-  };
-  busy: boolean;
+  collaboration: Collaboration;
+  model: Pick<NoteModel, "collaborations" | "latestMessageBefore">;
+  history: ReturnType<typeof messageHistory>;
+  artifacts: RecordedArtifact[];
+  meta: Pick<CollaborationView["meta"], "replay" | "history">;
   time: number;
-  commandHistory: {
-    hasOlder: boolean;
-    hasNewer: boolean;
-    older(): void;
-    newer(): void;
-  };
-  content: ReturnType<typeof useDetailPanel>;
-  action: Action;
+  commandHistory: ReturnType<typeof useCollaborationFeed>["commandHistory"];
+  content: Pick<ReturnType<typeof useDetailPanel>,
+    "panel" | "visible" | "messageTask" | "reference" | "read" | "result" | "select"
+  >;
+  actions: Pick<DesktopActions, "busy" | "request" | "copy" | "openArtifact">;
   selectCollaboration: (id: string) => void;
-  agentStatus: (participant: any) => string;
-  isFresh: (id: string) => boolean;
-  cue: (effect: { key: string; type: string }) => any;
+  onContinue: (id: string, sha256: string) => void;
+  agentStatus: (participant: GraphNode) => string;
 };
 
-export function DetailPanel({
-  alert,
-  panel,
-  visible,
-  collaboration: c,
-  model,
-  messages,
-  commands: cmds,
-  artifacts,
-  terminal,
-  meta,
-  busy,
-  time,
-  commandHistory,
-  content,
-  action,
-  selectCollaboration,
-  agentStatus,
-  isFresh,
-  cue,
-}: Props) {
-  const detailRound = model.collaborations[panel.value?.collab_id] || c;
-  const liveMessageBefore = meta.history?.before ? undefined : model.latestMessageBefore;
-  const reference = selectedReference(panel);
-  const referenceResult = content.result(reference);
-  const verifiedText = referenceResult?.status === "ready" ? referenceResult.text : undefined;
-  const referenceError = referenceResult?.status === "failed" ? referenceResult.error : undefined;
-  const missingReference = referenceResult?.status === "missing";
-  const referenceUnavailable = missingReference || referenceResult?.status === "failed";
-  const messageCopyText = reference ? verifiedText : panel.value?.body ?? "";
-  function copy(text: string | undefined) {
-    if (text !== undefined) void action(() => api.copy(text));
-  }
-  const fileCard = (a: any, round = c) => (
-    <FileCard
-      key={a.event_id}
-      a={a}
-      action={action}
-      accepted={artifactAccepted(round, a.event_id)}
-      approve={
-        round.id === c.id &&
-        !terminal &&
-        !meta.replay &&
-        !busy &&
-        artifacts.some((item) => item.event_id === a.event_id)
-          ? () =>
-              action(() =>
-                api.request(desktopRequests.reviewArtifact, {
-                  collab_id: c.id,
-                  epoch: c.epoch,
-                  artifact_id: a.event_id,
-                }),
-              )
-          : undefined
-      }
-    />
-  );
-  const rounds: any[] = [];
-  if (panel?.kind === "timeline") {
-    const seen = new Set<string>();
-    let round = c;
-    while (round && !seen.has(round.id)) {
-      seen.add(round.id);
-      rounds.push(round);
-      round = model.collaborations[round.upstream?.collab_id];
-    }
-  }
+export function DetailPanel(props: Props) {
+  const { alert, content } = props;
+  const { panel, visible } = content;
+  if (!panel) return null;
+  const { title, body } = panelView(panel, props);
   return (
     <aside
       className="details"
@@ -168,17 +48,7 @@ export function DetailPanel({
       aria-label="固定详情面板"
     >
       <div className="detail-head">
-        <span>
-          {panel.kind === "message"
-            ? `${names[panel.value.from]} → ${names[panel.value.to]}`
-            : panel.kind === "artifact"
-              ? "文件交付"
-              : panel.kind === "handoff"
-                ? "合作交接"
-                : panel.kind === "agent"
-                  ? names[panel.value.agent]
-                  : "消息与任务记录"}
-        </span>
+        <span>{title}</span>
         <button
           className="icon-button"
           aria-label="关闭详情"
@@ -189,286 +59,288 @@ export function DetailPanel({
       </div>
       {alert}
       <div className={`detail-body detail-${panel.kind}`}>
-        {panel.kind === "message" && (
+        {body}
+      </div>
+    </aside>
+  );
+}
+
+function panelView(panel: DetailSelection, {
+  collaboration: c,
+  model,
+  history,
+  artifacts,
+  meta,
+  time,
+  commandHistory,
+  content,
+  actions: { busy, request, copy, openArtifact },
+  selectCollaboration,
+  onContinue,
+  agentStatus,
+  isFresh,
+  cue,
+}: Props): { title: string; body: React.ReactNode } {
+  const { messageTask, reference } = content;
+
+  function files(group: DeliveryGroup) {
+    return artifactCards(group, {
+      collaboration: c, latest: artifacts, replay: meta.replay, busy,
+    }).map((card, index) => (
+      <FileCard
+        key={artifactRowKey(card.file, index)}
+        card={card}
+        openArtifact={openArtifact}
+        approve={(artifact_id) => request(desktopRequests.reviewArtifact, {
+          ...roundScope(c),
+          artifact_id,
+        })}
+      />
+    ));
+  }
+
+  switch (panel.kind) {
+    case "message": {
+      const message = messageBodyText(panel.value, reference, content.result(reference));
+      return {
+        title: messageRouteLabel(panel.value),
+        body: (
           <>
             <span className="metadata">
               {panel.value.type === "result" ? "结果" : "请求"} ·{" "}
-              {new Date(panel.value.time).toLocaleString("zh-CN")}
+              {journalTimestamp(panel.value.time).full}
             </span>
             <p className="message-original">
-              {verifiedText ?? panel.value.body}
+              {message.detail}
             </p>
-            {referenceResult?.status === "pending" && <small role="status">读取完整正文中…</small>}
-            {referenceUnavailable && (
+            {message.action === "pending" && <small role="status">读取完整正文中…</small>}
+            {(message.missing || message.failure) && (
               <>
-                <small role="status" title={referenceError}>
-                  {missingReference ? replayMissingReference : "完整正文暂时无法读取"}
+                <small role="status" title={message.error}>
+                  {message.missing ?? message.failure}
                 </small>
-                <button className="text-button" onClick={() => void content.read(reference)}>
-                  重试读取原文
-                </button>
+                {message.action === "retry" && (
+                  <button className="text-button" onClick={() => void content.read(reference)}>
+                    重试读取原文
+                  </button>
+                )}
               </>
             )}
             <button
               className="text-button"
-              disabled={messageCopyText === undefined}
-              onClick={() => copy(messageCopyText)}
+              disabled={message.copyText === undefined}
+              onClick={() => copy(message.copyText)}
             >
               <Icon name="copy" /> 复制原文
             </button>
-            {cmds
-              .filter(
-                (cmd) =>
-                  cmd.collab_id === detailRound.id &&
-                  cmd.task_id === panel.value.task_id,
-              )
-              .map((cmd) => {
-                const output = content.result(cmd.output_ref);
-                const unavailable = output?.status === "failed" || output?.status === "missing";
-                return (
-                  <div key={cmd.id} className="command-card">
-                    <code>{cmd.command}</code>
-                    <small>
-                      {cmd.finished
-                        ? `exit ${cmd.exit_code ?? "未提供"} · ${cmd.native_status || "已结算"}`
-                        : "执行中"}
-                      {cmd.finished
-                        ? ""
-                        : ` · 已运行 ${Math.max(0, Math.floor((time - Date.parse(cmd.started_at || cmd.time)) / 1000))} 秒`}
-                    </small>
-                    <pre>
-                      {output?.status === "ready" ? output.text
-                        : output?.status === "missing" ? replayMissingReference
-                        : cmd.summary || "暂无输出"}
-                    </pre>
-                    {cmd.output_ref?.path && output?.status !== "ready" && (
-                      <button
-                        className="text-button"
-                        disabled={output?.status === "pending"}
-                        title={output?.status === "failed" ? output.error : undefined}
-                        onClick={() => void content.read(cmd.output_ref)}
-                      >
-                        {unavailable ? "重试读取输出"
-                          : output?.status === "pending" ? "读取完整输出中…"
-                          : "展开完整输出"}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            {!meta.replay &&
-              (commandHistory.hasOlder || commandHistory.hasNewer) && (
-                <div className="history-page-controls">
-                  <button
-                    disabled={!commandHistory.hasOlder}
-                    onClick={commandHistory.older}
-                  >
-                    更早命令
-                  </button>
-                  <button
-                    disabled={!commandHistory.hasNewer}
-                    onClick={commandHistory.newer}
-                  >
-                    较新命令
-                  </button>
-                </div>
-              )}
-            {detailRound.artifacts
-              .filter((a: any) => a.source_task === panel.value.task_id)
-              .map((a: any) => fileCard(a, detailRound))}
+            <TaskCommands history={commandHistory} round={messageTask?.round} content={content} time={time} />
+            {messageTask && files(messageTask)}
           </>
-        )}
-        {panel.kind === "artifact" && fileCard(panel.value)}
-        {panel.kind === "handoff" && (
+        ),
+      };
+    }
+    case "artifact":
+      return { title: "文件交付", body: files({ round: c, artifacts: [panel.value] }) };
+    case "handoff": {
+      const versions = handoffVersions(c, panel.value);
+      const { older, latest } = versions;
+      const preview = !canDispatchEpoch(c.epoch) && !latest && versions.index >= 0 &&
+        deliveryStatus(c, meta.replay).canContinue;
+      const handoff = referenceView(reference, content.result(reference));
+      const unavailable = versions.unavailable || handoff.error?.includes("REFERENCE_VERSION_UNAVAILABLE");
+      return {
+        title: "合作交接",
+        body: (
           <>
-            <p>{panel.value.summary || "本轮交接"}</p>
+            <p>{deliveryPresentation(panel.value).summary || "本轮交接"}</p>
+            {versions.count > 1 && (
+              <div className="handoff-versions">
+                {versions.index >= 0 && <span>第 {versions.index + 1} / {versions.count} 版</span>}
+                {older && (
+                  <button className="text-button" onClick={() => content.select({
+                    kind: "handoff", value: older, archived: true,
+                  })}>查看上一版</button>
+                )}
+                {latest && (
+                  <button className="text-button" onClick={() => content.select({ kind: "handoff", value: latest })}>查看最新版</button>
+                )}
+              </div>
+            )}
             <button
               className="text-button handoff-copy"
-              disabled={verifiedText === undefined}
-              onClick={() => copy(verifiedText)}
+              disabled={unavailable || handoff.text === undefined}
+              onClick={() => copy(handoff.text)}
             >
               <Icon name="copy" />
               复制交接
             </button>
-            <pre title={referenceError}>
-              {verifiedText ?? (!reference ? "交接记录没有附带正文"
-                : missingReference ? replayMissingReference
-                : referenceResult?.status === "failed" ? "交接记录暂时无法读取"
-                : "读取交接记录中…")}
+            <pre title={handoff.error}>
+              {unavailable ? "原版本不可用" : handoff.text ?? handoff.missing ?? (!reference ? "交接记录没有附带正文"
+                : handoff.error !== undefined ? "交接记录暂时无法读取" : "读取交接记录中…")}
             </pre>
-            {referenceUnavailable && (
+            {preview && handoff.text !== undefined && !unavailable && (
+              panel.value.sha256 ? (
+                <button className="primary" onClick={() => {
+                  if (!panel.value.sha256) return;
+                  content.select(null);
+                  onContinue(c.id, panel.value.sha256);
+                }}>确认以这份交接新建合作</button>
+              ) : <p>这份旧交接无法验证版本。请核对内容，另开合作并手动填写需要带入的背景。</p>
+            )}
+            {!versions.unavailable && handoff.action === "retry" && (
               <button className="text-button" onClick={() => void content.read(reference)}>
                 重试读取交接
               </button>
             )}
           </>
-        )}
-        {panel.kind === "agent" && (
+        ),
+      };
+    }
+    case "agent": {
+      const member = Object.hasOwn(c.participants, panel.value.agent)
+        ? c.participants[panel.value.agent] : undefined;
+      return {
+        title: agentName(panel.value.agent),
+        body: (
           <>
-            <p>
-              {agentStatus(c.participants[panel.value.agent] || panel.value)}
-            </p>
-            {c.participants[panel.value.agent] && (
+            <p>{agentStatus(member ?? panel.value)}</p>
+            {member && (
               <>
                 <small>CLI 会话</small>
                 <code className="session-id">
-                  {c.participants[panel.value.agent].session_id || "尚未唤起"}
+                  {member.session_id || "尚未唤起"}
                 </code>
-                {c.participants[panel.value.agent].execution && (
+                {member.execution && (
                   <p>
                     模型设置：
                     <span className="copyable">
-                      {JSON.stringify(c.participants[panel.value.agent].execution.applied)}
+                      {JSON.stringify(member.execution.applied)}
                     </span>
                   </p>
                 )}
               </>
             )}
-            {messages
-              .filter(
-                (m: any) =>
-                  m.from === panel.value.agent || m.to === panel.value.agent,
-              )
-              .slice(-12)
-              .reverse()
-              .map((m: any) => (
+            {history.recentForAgent(c.id, panel.value.agent)
+              .map((m) => (
                 <button
                   className="timeline-row"
-                  key={m.id}
+                  key={m.seq}
                   onClick={() => content.select({ kind: "message", value: m })}
                 >
-                  <b>
-                    {m.from} → {m.to}
-                  </b>
+                  <b>{messageRouteLabel(m)}</b>
                   <span className="timeline-excerpt" title={m.body}>
                     {m.body}
                   </span>
                 </button>
               ))}
           </>
-        )}
-        {panel.kind === "timeline" &&
-          rounds.map((round, index) => {
-            const entries =
-              round.id === c.id
-                ? messages
-                : model.messages.filter((m: any) => m.collab_id === round.id);
-            return (
-              <details
-                className="timeline-round"
-                key={round.id}
-                open={index === 0}
+        ),
+      };
+    }
+    case "timeline":
+      return {
+        title: "消息与任务记录",
+        body: (
+          <RoundTimeline
+            rounds={history.timeline(c, model.collaborations)}
+            controls={messagePageControls(c.id, model.latestMessageBefore, meta)}
+            busy={busy}
+            isFresh={isFresh}
+            cue={cue}
+            onCopy={copy}
+            onRound={(id) => {
+              selectCollaboration(id);
+              content.select(null);
+            }}
+            onMessage={(value) => content.select({ kind: "message", value })}
+            onPage={(page) => void request(desktopRequests.historyPage, page)}
+          />
+        ),
+      };
+  }
+}
+
+function TaskCommands({ history, round, content, time }: {
+  round: Collaboration | undefined;
+  history: Props["commandHistory"];
+  content: Pick<Props["content"], "read" | "result">;
+  time: number;
+}) {
+  return (
+    <>
+      {history.commands.map((cmd) => {
+        const output = referenceView(cmd.output_ref, content.result(cmd.output_ref));
+        return (
+          <div key={commandKey(cmd, cmd.id)} className="command-card">
+            <code>{journalText(cmd.command)}</code>
+            <small>{commandAttempt(cmd)} · <span>{commandStatus(cmd, round, time)}</span></small>
+            <pre>{output.text ?? output.missing ?? journalText(cmd.summary || "暂无输出")}</pre>
+            {output.action && (
+              <button
+                className="text-button"
+                disabled={output.action === "pending"}
+                title={output.error}
+                onClick={() => void content.read(cmd.output_ref)}
               >
-                <summary>
-                  <Icon name="chevron" />
-                  <span title={round.title}>{round.title}</span>
-                  <small>
-                    {index === 0 ? "本轮" : "历史轮次"} · {entries.length} 条
-                  </small>
-                </summary>
-                <div className="timeline-track">
-                  {entries.length === 0 &&
-                    (round.id === c.id ? (
-                      <p className="empty">此页没有消息</p>
-                    ) : (
-                      <button
-                        className="text-button"
-                        onClick={() => {
-                          selectCollaboration(round.id);
-                          content.select(null);
-                        }}
-                      >
-                        按页查看此轮消息
-                      </button>
-                    ))}
-                  {entries.map((m: any) => (
-                    <TimelineMessage
-                      key={m.id}
-                      message={m}
-                      icons={meta.icons}
-                      fresh={isFresh(m.id)}
-                      pulse={
-                        m.type === "result"
-                          ? cue({ key: m.id, type: "done" })
-                          : undefined
-                      }
-                      onDetails={() => content.select({ kind: "message", value: m })}
-                    />
-                  ))}
-                </div>
-              </details>
-            );
-          })}
-        {panel.kind === "timeline" && !meta.replay && (
-          <div className="history-page-controls">
-            <button
-              disabled={busy || (liveMessageBefore === undefined && !meta.history?.has_older)}
-              onClick={() =>
-                void action(() =>
-                  api.request(desktopRequests.historyPage, {
-                    direction: "older",
-                    ...(liveMessageBefore !== undefined && {
-                      anchor: { collab_id: c.id, before: liveMessageBefore },
-                    }),
-                  }),
-                )
-              }
-            >
-              更早消息
-            </button>
-            <button
-              disabled={busy || !meta.history?.can_newer}
-              onClick={() =>
-                void action(() =>
-                  api.request(desktopRequests.historyPage, { direction: "newer" }),
-                )
-              }
-            >
-              较新消息
-            </button>
-            <button
-              disabled={busy || !meta.history?.before}
-              onClick={() =>
-                void action(() =>
-                  api.request(desktopRequests.historyPage, { direction: "latest" }),
-                )
-              }
-            >
-              回到最新
-            </button>
+                {output.action === "retry" ? "重试读取输出"
+                  : output.action === "pending" ? "读取完整输出中…"
+                  : "展开完整输出"}
+              </button>
+            )}
           </div>
-        )}
-      </div>
-    </aside>
+        );
+      })}
+      {(history.hasOlder || history.hasNewer) && (
+        <div className="history-page-controls">
+          <button disabled={!history.hasOlder} onClick={history.older}>
+            更早命令
+          </button>
+          <button disabled={!history.hasNewer} onClick={history.newer}>
+            较新命令
+          </button>
+        </div>
+      )}
+    </>
   );
 }
-function FileCard({ a, action, accepted, approve }: any) {
+
+function FileCard({ card, openArtifact, approve }: {
+  card: ArtifactCard;
+  openArtifact: DesktopActions["openArtifact"];
+  approve: (id: string) => Promise<unknown>;
+}) {
+  const { file, view, accepted, approveId } = card;
+  function open(folder: boolean) {
+    if (view.openId) openArtifact(view.openId, folder);
+  }
   return (
     <div className="file-card">
       <span className="metadata">
-        {a.shared ? "已分享" : "尚未分享"}
+        {file.shared ? "已分享" : "尚未分享"}
       </span>
-      <h3>{fileName(a.path)}</h3>
-      <p>{a.summary}</p>
-      <code>{a.path}</code>
-      <small>SHA-256 · <span className="copyable">{a.sha256}</span></small>
-      <small>来源任务 · <span className="copyable">{a.source_task}</span></small>
+      <h3>{view.name}</h3>
+      <p>{view.summary}</p>
+      <code>{view.path}</code>
+      <small>SHA-256 · <span className="copyable">{view.sha256}</span></small>
+      <small>来源任务 · <span className="copyable">{journalText(file.source_task)}</span></small>
       {accepted && <small>此版本已验收</small>}
       <div>
         <button
           className="text-button"
-          onClick={() => void action(() => api.openArtifact(a.event_id, false))}
+          disabled={!view.openId}
+          onClick={() => open(false)}
         >
           <Icon name="arrow" /> 打开文件
         </button>
         <button
           className="text-button"
-          onClick={() => void action(() => api.openArtifact(a.event_id, true))}
+          disabled={!view.openId}
+          onClick={() => open(true)}
         >
           <Icon name="folder" /> 所在目录
         </button>
-        {approve && !accepted && (
-          <button className="text-button" onClick={() => void approve()}>
+        {approveId && (
+          <button className="text-button" onClick={() => void approve(approveId)}>
             验收此文件
           </button>
         )}

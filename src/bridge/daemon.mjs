@@ -1,88 +1,84 @@
-import { randomInt } from "node:crypto";
-import { once } from "node:events";
+import { asError, errorMessage, errorStack, observeSafely } from "./system-errors.mjs";
+import { listenLoopback, loopback, maxTcpPort } from "./loopback.mjs";
+import { setImmediate } from "node:timers/promises";
 import http from "node:http";
 import net from "node:net";
-import { mkdirSync, appendFileSync, chmodSync } from "node:fs";
+import { mkdirSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDirectRun } from "./entrypoint.mjs";
 import { createEventSubscriptions } from "./event-subscriptions.mjs";
-import { dataHome, bridgePipe } from "./paths.mjs";
+import { dataHome, bridgePipe, endpointFileFor } from "./paths.mjs";
 import { Journal } from "./journal.mjs";
 import { Engine } from "./engine.mjs";
 import { uiLauncher } from "./ui-launcher.mjs";
-import { projectRoot } from "./discover.mjs";
 import { loadConfig } from "./config.mjs";
-import { readAppManifest, sourceVersion } from "./version.mjs";
+import { bridgeBuild } from "./version.mjs";
 import { createBridgeAccess } from "./bridge-access.mjs";
 import { createBridgeRpc } from "./bridge-rpc.mjs";
 import { handleRpcHttp } from "./rpc-http.mjs";
 import { createAdapter } from "./adapters/index.mjs";
 import { createModelCatalog } from "./execution-options.mjs";
 
-function recordBridgeFailure(home, error) {
+/** @param {string} home @param {unknown} reason */
+function recordBridgeFailure(home, reason) {
+  const error = asError(reason, "BRIDGE_FAILURE");
   try {
     appendFileSync(
       join(home, "bridge.log"),
-      `${new Date().toISOString()} ${error.stack || error}\n`,
+      `${new Date().toISOString()} ${errorStack(error) || error.message}\n`,
     );
   } catch (failure) {
-    console.error("Bridge audit write failed", failure.message);
+    observeSafely(() => console.error("Bridge audit write failed", errorMessage(failure)));
   }
 }
 
-const firstDynamicPort = 49152;
-const afterLastDynamicPort = 65536;
-const automaticPortAttempts = 16;
-
-async function listenLoopback(server, port) {
-  const automatic = port === 0;
-  for (let attempt = 1; ; attempt++) {
-    const candidate = automatic ? randomInt(firstDynamicPort, afterLastDynamicPort) : port;
-    try {
-      server.listen(candidate, "127.0.0.1");
-      await once(server, "listening");
-      return;
-    } catch (error) {
-      if (
-        !automatic ||
-        attempt === automaticPortAttempts ||
-        !["EADDRINUSE", "EACCES"].includes(error.code)
-      )
-        throw error;
-    }
-  }
-}
-
+/**
+ * @param {{
+ *   home?: string, port?: number,
+ *   engineOptions?: Omit<import("./engine.mjs").EngineOptions, "issueWorkerEndpoint">
+ * }} [options]
+ */
 export async function startDaemon({
   home = dataHome,
   engineOptions = {},
   port = 0,
 } = {}) {
+  if (!Number.isInteger(port) || port < 0 || port > maxTcpPort)
+    throw new Error("INVALID_BRIDGE_PORT");
   mkdirSync(home, { recursive: true });
   const config = loadConfig(home);
+  /** @param {unknown} error */
   const audit = (error) => recordBridgeFailure(home, error);
-  const journal = new Journal(home, { onObserverError: audit });
-  const modelCatalog = createModelCatalog();
-  let engine, subscriptions, server;
+  // Startup rollback can see only services whose construction has finished.
+  /** @type {{modelCatalog?: ReturnType<typeof createModelCatalog>,
+   *   subscriptions?: ReturnType<typeof createEventSubscriptions>, engine?: Engine, server?: http.Server}} */
+  const acquired = {};
+  /** @type {Promise<void> | undefined} */
   let closing;
   const shutdownController = new AbortController();
   const shutdownSignal = shutdownController.signal;
+  /** @type {PromiseWithResolvers<void>} */
   const released = Promise.withResolvers();
+  const journal = new Journal(home, { onObserverError: audit });
 
+  /** @param {boolean} preserve */
   async function release(preserve) {
     shutdownController.abort(new Error("BRIDGE_RELOADING"));
     let failure;
+    const { engine, server, modelCatalog, subscriptions } = acquired;
     for (const dispose of [
       () => engine?.destroy({ preserve }),
-      () => modelCatalog.close(shutdownSignal.reason),
+      () => modelCatalog?.close(shutdownSignal.reason),
       () => subscriptions?.close(),
       () => server?.listening && new Promise((resolve, reject) => {
-        server.close((error) => error ? reject(error) : resolve());
+        server.close((error) => error ? reject(error) : resolve(undefined));
       }),
       () => journal.close(),
     ]) {
       try {
         await dispose();
-      } catch (error) {
+      } catch (reason) {
+        const error = asError(reason, "BRIDGE_CLEANUP_FAILED");
         if (failure) audit(error);
         else failure = error;
       }
@@ -90,33 +86,52 @@ export async function startDaemon({
     if (failure) throw failure;
   }
 
-  function beginShutdown(preserve) {
-    if (closing) return closing;
-    engine.prepareShutdown(preserve);
-    // Let the shutdown RPC finish sending its reply before closing its listener.
-    closing = new Promise((resolve) => setImmediate(resolve))
-      .then(() => release(preserve))
-      .finally(released.resolve);
-    return closing;
-  }
-
-  async function close({ preserve = false } = {}) {
-    return beginShutdown(preserve);
-  }
-
   try {
+    const modelCatalog = createModelCatalog();
+    acquired.modelCatalog = modelCatalog;
+    const subscriptions = createEventSubscriptions(journal, { onBackgroundError: audit });
+    acquired.subscriptions = subscriptions;
     const ui = uiLauncher(journal, { lifetime: shutdownSignal });
-    engine = new Engine(journal, {
+    // Issued only when a worker starts, after the listener has an address.
+    /** @type {(...args: Parameters<ReturnType<typeof createBridgeAccess>["issue"]>) => import("./paths.mjs").BridgeEndpoint} */
+    const issueWorkerEndpoint = (collaboration, task, host) => ({
+      url: address,
+      token: access.issue(collaboration, task, host),
+    });
+    const engine = new Engine(journal, {
       ...config,
-      factory: (kind, { cwd } = {}) => createAdapter(kind, { cwd, modelCatalog }),
+      factory: (kind, { cwd }) => createAdapter(kind, { cwd, modelCatalog }),
       onBackgroundError: audit,
       ...engineOptions,
+      issueWorkerEndpoint,
       ui: engineOptions.ui || ui,
     });
+    acquired.engine = engine;
     const access = createBridgeAccess(engine);
-    subscriptions = createEventSubscriptions(journal);
-    const buildId = sourceVersion();
-    const { version } = readAppManifest();
+
+    let preparing = false;
+    /** @param {boolean} preserve @returns {Promise<void>} */
+    const beginShutdown = (preserve) => {
+      if (closing) return closing;
+      // Preparation can synchronously abort an active read. Its listeners
+      // must join the accepted close or try again if preparation declined.
+      if (preparing) return Promise.resolve().then(() => beginShutdown(preserve));
+      preparing = true;
+      try {
+        engine.prepareShutdown(preserve);
+        // Let the shutdown RPC send its receipt before releasing the listener.
+        closing = setImmediate().then(() => release(preserve)).finally(released.resolve);
+        return closing;
+      } finally {
+        preparing = false;
+      }
+    };
+
+    async function close({ preserve = false } = {}) {
+      return beginShutdown(preserve);
+    }
+
+    const { version, buildId } = bridgeBuild();
     const rpc = createBridgeRpc({
       engine,
       journal,
@@ -141,32 +156,47 @@ export async function startDaemon({
         return { ok: true };
       },
     });
-    server = http.createServer(async (req, res) => {
-      const url = new URL(req.url, "http://127.0.0.1");
-      const principal = access.authenticate(req.headers);
-      if (!principal) {
-        res.writeHead(403).end();
-        return;
+    const server = http.createServer(async (req, res) => {
+      /** @param {unknown} error */
+      const fail = (error) => {
+        audit(error);
+        if (!res.destroyed) observeSafely(() => res.destroy(), audit);
+      };
+      res.on("error", fail);
+      try {
+        const principal = access.authenticate(req.headers);
+        if (!principal) {
+          res.writeHead(403).end();
+          return;
+        }
+        const url = req.url && URL.parse(req.url, `http://${loopback}`);
+        if (!url) {
+          res.writeHead(400).end();
+          return;
+        }
+        const { owner, scope, scopeSignal } = principal;
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        if (req.method === "GET" && url.pathname === "/events" && owner) {
+          subscriptions.subscribe(res, {
+            after: url.searchParams.get("after"),
+            collaborationId: url.searchParams.get("collab_id"),
+          });
+          return;
+        }
+        if (req.method === "POST" && url.pathname === "/rpc") {
+          await handleRpcHttp(req, res, { rpc, scope, scopeSignal, audit, shutdownSignal });
+          return;
+        }
+        res.writeHead(404).end();
+      } catch (error) {
+        // A rejected request listener is not observed by the HTTP server.
+        fail(error);
       }
-      const { owner, scope, scopeSignal } = principal;
-      res.setHeader("Cache-Control", "no-store");
-      res.setHeader("X-Content-Type-Options", "nosniff");
-      if (req.method === "GET" && url.pathname === "/events" && owner) {
-        subscriptions.subscribe(res, {
-          after: url.searchParams.get("after"),
-          collaborationId: url.searchParams.get("collab_id"),
-        });
-        return;
-      }
-      if (req.method === "POST" && url.pathname === "/rpc") {
-        await handleRpcHttp(req, res, { rpc, scope, scopeSignal, audit, shutdownSignal });
-        return;
-      }
-      res.writeHead(404).end();
     });
-    await listenLoopback(server, port);
+    acquired.server = server;
+    const address = await listenLoopback(server, port);
     server.on("error", audit);
-    const address = `http://127.0.0.1:${server.address().port}`;
     const descriptor = {
       url: address,
       token: access.token,
@@ -174,30 +204,11 @@ export async function startDaemon({
       home,
       started_at: new Date().toISOString(),
     };
-    journal.writeJson(join(home, "endpoint.json"), descriptor);
-    try {
-      chmodSync(join(home, "endpoint.json"), 0o600);
-    } catch {}
-    engine.mcpServers = (c, task) => {
-      const capability = access.issue(c, task);
-      return [
-        {
-          name: "agentsbridge",
-          command: process.execPath,
-          args: [join(projectRoot, "src/bridge/mcp.mjs")],
-          env: [
-            { name: "AGENTSBRIDGE_URL", value: address },
-            { name: "AGENTSBRIDGE_TOKEN", value: capability },
-            { name: "AGENTSBRIDGE_COLLAB_ID", value: c.id },
-            { name: "AGENTSBRIDGE_EPOCH", value: String(task.epoch) },
-            { name: "AGENTSBRIDGE_AGENT", value: task.to },
-          ],
-        },
-      ];
-    };
+    // Set the requested mode before the first credential byte is written.
+    journal.writeJson(endpointFileFor(home), descriptor, { mode: 0o600 });
     engine.on("event", access.observe);
     engine.on("collaborationTerminal", access.revoke);
-    return { server, journal, engine, descriptor, close, released: released.promise };
+    return { server, journal, engine, descriptor, issueWorkerEndpoint, close, released: released.promise };
   } catch (error) {
     try {
       await release(true);
@@ -207,11 +218,7 @@ export async function startDaemon({
     throw error;
   }
 }
-if (
-  process.argv[1] &&
-  import.meta.url ===
-    new URL(`file:///${process.argv[1].replace(/\\/g, "/")}`).href
-) {
+if (isDirectRun(import.meta)) {
   // OS-owned named pipe is the single-instance lock; stale endpoint files are harmless.
   mkdirSync(dataHome, { recursive: true });
   const lock = net.createServer((socket) => {

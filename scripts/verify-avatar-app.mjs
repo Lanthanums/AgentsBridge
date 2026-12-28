@@ -1,49 +1,44 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { _electron } from "playwright";
+import { saveScreenshot } from "./browser-run.mjs";
+import { isDirectRun } from "../src/bridge/entrypoint.mjs";
+import { stopThroughDialog } from "./desktop-qa-fixture.mjs";
+import { measureIdleCpu } from "./desktop-qa-motion.mjs";
+import { verifyDesktopReplay } from "./desktop-qa-replay.mjs";
+import { verifyDisplaySettings } from "./desktop-qa-settings.mjs";
 
-const output = resolve("outputs/avatar-preview");
-mkdirSync(output, { recursive: true });
-const env = {
-  ...process.env,
-  AGENTSBRIDGE_HOME: mkdtempSync(join(tmpdir(), "ab-avatars-")),
-};
-delete env.ELECTRON_RUN_AS_NODE;
-const app = await _electron.launch({
-  args: [process.cwd(), "--replay", "--qa"],
-  env,
-});
-try {
-  const page = await app.firstWindow();
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+if (isDirectRun(import.meta)) {
+  const report = await verifyDesktopReplay({
+    outputName: "avatar-preview",
+    reportFile: "app-verification.json",
+    prefix: "ab-avatars-",
+    errorField: "errors",
+    verify: verifyAvatarApp,
+  });
+  console.log(JSON.stringify(report));
+}
+
+/** @param {import("./desktop-qa-replay.mjs").ReplayWindow} window */
+async function verifyAvatarApp({ app, page, nativeWindow, attachment }) {
   await page.emulateMedia({ colorScheme: "dark" });
+  /** @param {string} name */
   const capture = (name) =>
-    page.screenshot({ path: join(output, `app-${name}.png`) });
+    saveScreenshot(page, attachment(`app-${name}.png`));
   const codex = page.locator('.canvas [data-agent="codex"].agent-avatar');
   await codex.locator('[data-glyph="thought"]').waitFor();
   assert.equal(
     await codex.evaluate((el) => getComputedStyle(el).width),
     "48px",
   );
-  await page.getByRole("button", { name: "设置" }).click();
-  await page.getByRole("button", {name: "显示", exact: true}).click();
-  const threshold = page.getByRole("spinbutton", {
-    name: "思考较久阈值（秒）",
+  await verifyDisplaySettings(page, async (threshold) => {
+    await threshold.fill("15");
+    await threshold.press("Tab");
+    await codex.locator('[data-glyph="drop"]').waitFor();
+    assert.equal(
+      await page.evaluate(() => localStorage.getItem("ab.avatarLongSeconds")),
+      "15",
+    );
   });
-  await threshold.fill("15");
-  await threshold.press("Tab");
-  await codex.locator('[data-glyph="drop"]').waitFor();
-  assert.equal(
-    await page.evaluate(() => localStorage.getItem("ab.avatarLongSeconds")),
-    "15",
-  );
-  await page.keyboard.press("Escape");
-  await app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows()[0].minimize(),
-  );
+  await nativeWindow.evaluate((window) => window.minimize());
   await page.waitForFunction(
     () =>
       document.querySelector("main")?.dataset.motion === "still" &&
@@ -55,20 +50,17 @@ try {
     null,
     { polling: 50 },
   );
-  await app.evaluate(({ BrowserWindow }) =>
-    BrowserWindow.getAllWindows()[0].restore(),
-  );
+  await nativeWindow.evaluate((window) => window.restore());
   await page.waitForFunction(() =>
     document
       .querySelector('.agent-avatar[data-avatar-loop="think"]')
       ?.getAnimations({ subtree: true })
       .some((animation) => animation.playState === "running"),
   );
-  await page.waitForFunction(
-    () =>
-      Number(getComputedStyle(document.querySelector(".graph-edge")).opacity) >
-      0.35,
-  );
+  await page.waitForFunction(() => {
+    const edge = document.querySelector(".graph-edge");
+    return edge && Number(getComputedStyle(edge).opacity) > 0.35;
+  });
   await capture("canvas");
 
   await page.getByLabel("收起为悬浮条").click();
@@ -84,13 +76,11 @@ try {
   const ball = page.locator(".dock-app-icon .agent-avatar");
   await ball.waitFor();
   assert.equal(await ball.evaluate((el) => getComputedStyle(el).width), "24px");
-  await page.waitForFunction(
-    () =>
-      !document.body.classList.contains("window-transitioning") &&
-      document
-        .querySelector(".dock-ball-shell:not(.preview) .avatar-bubble")
-        ?.getBoundingClientRect().right <= 23.5,
-  );
+  await page.waitForFunction(() => {
+    const bubble = document.querySelector(".dock-ball-shell:not(.preview) .avatar-bubble");
+    return bubble && !document.body.classList.contains("window-transitioning") &&
+      bubble.getBoundingClientRect().right <= 23.5;
+  });
   await capture("ball-collapsed");
   await page.getByLabel("打开协作便签").hover({ position: { x: 12, y: 22 } });
   await page.locator(".dock-ball-shell.preview").waitFor();
@@ -119,40 +109,26 @@ try {
   await capture("form");
   await page.keyboard.press("Escape");
 
-  await page.getByRole("button", { name: "停止合作", exact: true }).click();
-  await page.getByRole("button", { name: "确认停止" }).click();
+  await stopThroughDialog(page, { replay: true });
   await codex.locator('[data-glyph="stop"]').waitFor();
-  const stopped = await codex.evaluate((el) => ({
-    filter: getComputedStyle(el.querySelector(".avatar-art")).filter,
-    loops: el
-      .getAnimations({ subtree: true })
-      .filter(
-        (animation) => animation.effect.getTiming().iterations === Infinity,
+  const stopped = await codex.evaluate((el) => {
+    const art = el.querySelector(".avatar-art");
+    if (!art) throw new Error("Stopped avatar is missing its artwork");
+    return {
+      filter: getComputedStyle(art).filter,
+      loops: el.getAnimations({ subtree: true }).filter(
+        (animation) => animation.effect?.getTiming().iterations === Infinity,
       ).length,
-  }));
+    };
+  });
   assert.deepEqual(stopped, { filter: "none", loops: 0 });
   await page.waitForTimeout(900);
-  const cpu = () =>
-    app.evaluate(({ app }) =>
-      app
-        .getAppMetrics()
-        .map(({ pid, cpu }) => [pid, cpu.cumulativeCPUUsage || 0]),
-    );
-  const before = new Map(await cpu());
-  const start = performance.now();
-  await page.waitForTimeout(5000);
-  const after = await cpu();
-  const seconds = after.reduce(
-    (sum, [pid, usage]) =>
-      sum + Math.max(0, usage - (before.get(pid) ?? usage)),
-    0,
-  );
-  const sampleMs = performance.now() - start;
+  const { cpuSeconds, elapsedMs } = await measureIdleCpu({ app, page }, "continuing");
   await page.getByRole("button", { name: "设置", exact: true }).click();
   await page.getByRole("button", { name: "窗口", exact: true }).click();
   await page.getByRole("button", { name: "悬浮球", exact: true }).click();
   await page.locator(".dock-ball-shell.idle").waitFor({ timeout: 5000 });
-  const result = {
+  return {
     checks: [
       "five surfaces",
       "persisted long-thinking threshold",
@@ -161,18 +137,9 @@ try {
       "dock directly from the note via the settings submenu",
     ],
     idleCpu: {
-      sampleMs: Math.round(sampleMs),
-      cpuSeconds: seconds,
-      oneCorePercent: (seconds * 100000) / sampleMs,
+      sampleMs: Math.round(elapsedMs),
+      cpuSeconds,
+      oneCorePercent: (cpuSeconds * 100000) / elapsedMs,
     },
-    errors,
   };
-  assert.deepEqual(errors, []);
-  writeFileSync(
-    join(output, "app-verification.json"),
-    JSON.stringify(result, null, 2),
-  );
-  console.log(JSON.stringify(result));
-} finally {
-  await app.close();
 }

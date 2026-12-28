@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
+import { eventSchemaVersion } from "../src/bridge/event-envelope.mjs";
 import { Journal } from "../src/bridge/journal.mjs";
 
 const schema = JSON.parse(
@@ -10,14 +11,14 @@ const schema = JSON.parse(
 );
 
 test("the event schema matches both scoped and global journal records", () => {
-  const home = mkdtempSync(join(tmpdir(), "ab-envelope-"));
-  const journal = new Journal(home);
+  const home = fixtureDirectory("ab-envelope-");
   const collaboration = {
     id: "collaboration",
     project_id: "project",
     epoch: 3,
   };
-  try {
+  {
+    using journal = new Journal(home);
     journal.append(
       "bridge.reloading",
       null,
@@ -43,8 +44,6 @@ test("the event schema matches both scoped and global journal records", () => {
         agent: "kimi",
       },
     );
-  } finally {
-    journal.close();
   }
   const [global, project, scoped] = readFileSync(
     join(home, "events.jsonl"),
@@ -62,8 +61,9 @@ test("the event schema matches both scoped and global journal records", () => {
   assert.deepEqual(Object.keys(global), schema.required);
   assert.deepEqual(Object.keys(project), Object.keys(schema.properties));
   assert.deepEqual(Object.keys(scoped), Object.keys(schema.properties));
+  assert.equal(eventSchemaVersion, schema.properties.schema_version.const);
   for (const event of [global, project, scoped]) {
-    assert.equal(event.schema_version, schema.properties.schema_version.const);
+    assert.equal(event.schema_version, eventSchemaVersion);
     assert.equal(new Date(event.time).toISOString(), event.time);
   }
   assert.deepEqual([global.seq, project.seq, scoped.seq], [1, 2, 3]);

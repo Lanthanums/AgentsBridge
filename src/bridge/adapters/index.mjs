@@ -1,48 +1,52 @@
 import { dataHome } from "../paths.mjs";
-import { discover } from "../discover.mjs";
+import { discover, pinLaunchSpec, unavailableCliError } from "../discover.mjs";
 import { verifiedCapabilities } from "../probed.mjs";
 import { CodexAdapter } from "./codex.mjs";
-import { DshAdapter } from "./dsh.mjs";
-import { KimiAdapter } from "./kimi.mjs";
 import { CursorAdapter } from "./cursor.mjs";
 import { AcpAdapter } from "./acp.mjs";
-import { usesGoogleAcp } from "../agents.mjs";
+import { isWorkerKind, usesGoogleAcp, workerKinds } from "../agents.mjs";
 
+/**
+ * @typedef {import("../agents.mjs").WorkerKind} WorkerKind
+ * @typedef {import("../agents.mjs").ParticipantKind} ParticipantKind
+ * @typedef {import("./cursor.mjs").CursorOptions & {
+ *   cwd?: string, probe?: boolean, specs?: Partial<Record<WorkerKind, import("../discover.mjs").CliSpec>>
+ * }} AdapterOptions
+ */
+
+/** @param {{cwd?: string}} [options] */
 export function availableWorkers({ cwd } = {}) {
-  return Object.entries(discover({ cwd }))
-    .filter(
-      ([agent, spec]) =>
-        spec.available && verifiedCapabilities(dataHome, agent, spec),
-    )
-    .map(([agent]) => agent);
+  const specs = discover({ cwd });
+  return workerKinds.filter((agent) =>
+    specs[agent].available && verifiedCapabilities(dataHome, agent, specs[agent])
+  );
 }
 
+/** @param {ParticipantKind} kind @param {AdapterOptions} [options] */
 export function createAdapter(kind, options = {}) {
-  const spec = (options.specs || discover({ cwd: options.cwd }))[kind];
-  if (!spec?.available) throw new Error(`CLI_NOT_INSTALLED: ${kind}`);
-  // These CLIs negotiate ACP capabilities at startup, including after self-updates.
+  // Older participants can be addressable without a corresponding CLI.
+  /** @type {Partial<Record<ParticipantKind, import("../discover.mjs").CliSpec>>} */
+  const specs = options.specs ?? discover({ cwd: options.cwd });
+  const spec = pinLaunchSpec(specs[kind]);
+  if (!spec) throw unavailableCliError(kind);
+  if (!isWorkerKind(kind)) throw new Error(`CLI_NOT_PROBED: ${kind}`);
+  // Google ACP negotiates at startup, including after self-updates.
   if (usesGoogleAcp(kind))
-    return new AcpAdapter(kind, spec, {
-      persistent: true,
-      interrupt: "protocol_and_tree",
-      token_delta: true,
-    });
-  const Cls = {
-    codex: CodexAdapter,
-    dsh: DshAdapter,
-    kimi: KimiAdapter,
-    cursor: CursorAdapter,
-  }[kind];
-  if (!Cls) throw new Error(`CLI_NOT_PROBED: ${kind}`);
-  const probe = options.probe;
+    return new AcpAdapter(kind, spec);
+  const probe = Object.hasOwn(options, "probe") && options.probe === true;
+  /** @param {import("../discover.mjs").LaunchSpec} candidate */
   const verifyLaunch = (candidate) => {
-    if (!verifiedCapabilities(dataHome, kind, candidate) && !probe)
+    if (!verifiedCapabilities(dataHome, kind, candidate))
       throw new Error(
         `CLI_CAPABILITIES_CHANGED: ${kind}; run CLI probes before enabling this version`,
       );
   };
-  verifyLaunch(spec);
-  const adapter = new Cls(spec, options);
+  if (!probe) verifyLaunch(spec);
+  const adapter = kind === "codex"
+    ? new CodexAdapter(spec)
+    : kind === "cursor"
+      ? new CursorAdapter(spec, options)
+      : new AcpAdapter(kind, spec);
   if (!probe) adapter.verifyLaunch = verifyLaunch;
   adapter.capabilities.probed = true;
   return adapter;

@@ -1,505 +1,51 @@
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { setImmediate as settle, setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { syncBuiltinESMExports } from "node:module";
+import { setImmediate as settle } from "node:timers/promises";
+import { waitForStep } from "../scripts/verification-step.mjs";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { mockBuiltin, restoreBuiltins } from "./fixtures/builtin-mocks.mjs";
+import { fixtureDirectory } from "./fixtures/directory.mjs";
+import { waitForFixtureExit } from "./fixtures/process-exit.mjs";
+import { processPresence } from "../native/process-tree.mjs";
+import { waitForPidMarker } from "../scripts/pid-marker.mjs";
 import { killTree, launch, Rpc } from "../src/bridge/process.mjs";
 import { JsonlRpc, observeProcessLines } from "../src/bridge/process-transport.mjs";
 import { AcpAdapter } from "../src/bridge/adapters/acp.mjs";
 import { CodexAdapter } from "../src/bridge/adapters/codex.mjs";
-import { createModelCatalog } from "../src/bridge/execution-options.mjs";
 
 const spec = { command: process.execPath, available: true };
 
-function acpConfigurationSpec(scenario) {
-  return { ...spec, args: ["-e", `
-    const input = require("node:readline").createInterface({ input: process.stdin });
-    const sessionId = "configuration-session";
-    const scenario = ${JSON.stringify(scenario)};
-    let model = "base";
-    let effort = "low";
-    let prompts = 0;
-    const options = () => [
-      { id: "model", currentValue: model, options: [{ value: "base" }, { value: "selected" }] },
-      { id: "thinking", currentValue: effort, options: [{ value: "low" }, { value: "high" }] },
-    ];
-    const write = (...frames) => process.stdout.write(frames.map((frame) => JSON.stringify(frame)).join("\\n") + "\\n");
-    const update = () => ({
-      method: "session/update",
-      params: { sessionId, update: { sessionUpdate: "config_option_update", configOptions: options() } },
-    });
-    input.on("line", (line) => {
-      const { id, method, params } = JSON.parse(line);
-      const reply = (result) => ({ id, result });
-      switch (method) {
-        case "initialize":
-          return write(reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } }));
-        case "session/new": {
-          if (scenario === "unverified-startup") return write(reply({ configOptions: options() }));
-          if (scenario === "startup-early-options") {
-            model = "selected";
-            return write(update(), reply({ sessionId }));
-          }
-          if (scenario === "startup-modern-model") {
-            return write(reply({ sessionId, models: {
-              currentModelId: "old", availableModels: [{ modelId: "old", name: "Old" }],
-            } }), update());
-          }
-          if (scenario === "modern-ack-loses-model") return write(reply({
-            sessionId, configOptions: options(),
-            models: { currentModelId: "selected", availableModels: [{ modelId: "selected" }] },
-          }));
-          const opened = reply({ sessionId, configOptions: options() });
-          if (scenario === "startup-wrong-session") {
-            const updateForAnotherSession = update();
-            updateForAnotherSession.params.sessionId = "another-session";
-            return write(opened, updateForAnotherSession);
-          }
-          if (scenario !== "startup-update") return write(opened);
-          model = "selected";
-          return write(opened, update());
-        }
-        case "session/set_config_option": {
-          if (scenario === "modern-ack-loses-model") return write(reply({ configOptions: [] }));
-          if (params.configId === "model") model = params.value;
-          else effort = params.value;
-          if (params.configId === "thinking" && scenario === "effort-reverts-model") model = "base";
-          const configured = reply({ configOptions: options() });
-          if ((params.configId === "thinking" && scenario === "notification-after-effort") ||
-              (params.configId === "model" && scenario === "notification-after-model")) {
-            model = "base";
-            return write(configured, update());
-          }
-          if (params.configId === "thinking" && scenario === "notification-before-effort") {
-            model = "base";
-            const previous = update();
-            model = "selected";
-            return write(previous, configured);
-          }
-          return write(configured);
-        }
-        case "fixture/drift":
-          model = "base";
-          return write(update(), reply({}));
-        case "fixture/prompt-count":
-          return write(reply(prompts));
-        case "session/prompt":
-          prompts++;
-          return write(reply({ stopReason: "end_turn" }));
-      }
-    });
-  `, "--"] };
-}
-
-for (const scenario of ["effort-reverts-model", "notification-after-effort"]) {
-  test(`ACP rejects an execution model reverted by ${scenario}`, async (t) => {
-    const adapter = new AcpAdapter("dsh", acpConfigurationSpec(scenario));
-    t.after(() => adapter.destroy());
-    const reported = [];
-    adapter.on("event", ({ type, data }) => {
-      if (type === "execution") reported.push(data);
-    });
-    await adapter.start({ cwd: tmpdir() });
-    await assert.rejects(adapter.configure({ model: "selected", reasoning_effort: "high" }), /EXECUTION_MISMATCH: model/);
-    assert.deepEqual(reported, []);
-    assert.equal(await adapter.rpc.request("fixture/prompt-count"), 0);
-  });
-}
-
-test("ACP keeps a later execution response and guards the prompt against subsequent configuration changes", async (t) => {
-  const adapter = new AcpAdapter("dsh", acpConfigurationSpec("notification-before-effort"));
-  t.after(() => adapter.destroy());
-  const reported = [];
-  adapter.on("event", ({ type, data }) => {
-    if (type === "execution") reported.push(data.applied);
-  });
-  await adapter.start({ cwd: tmpdir() });
-  await adapter.configure({ model: "selected", reasoning_effort: "high" });
-  assert.deepEqual(reported.at(-1), { model: "selected", reasoning_effort: "high" });
-  await adapter.rpc.request("fixture/drift");
-  await assert.rejects(adapter.send("must not reach provider"), /EXECUTION_MISMATCH: model/);
-  assert.equal(await adapter.rpc.request("fixture/prompt-count"), 0);
-});
-
-test("ACP catalog uses the same frame order for session startup and requested model verification", async (t) => {
-  const catalog = createModelCatalog();
-  t.after(() => catalog.close());
-  const read = (scenario, model) => catalog.query({
-    to: "dsh", cwd: tmpdir(), model, refresh: true, specs: { dsh: acpConfigurationSpec(scenario) },
-  });
-  const initial = await read("startup-update");
-  assert.equal(initial.current_model, "selected");
-  assert.equal((await read("startup-early-options")).current_model, "selected");
-  await assert.rejects(read("unverified-startup"), /SESSION_ID_UNVERIFIABLE/);
-  await assert.rejects(read("notification-after-model", "selected"), /EXECUTION_MISMATCH: model/);
-});
-
-test("ACP chooses the current model API when a Google session starts advertising a modern option", async (t) => {
-  const probe = createModelCatalog();
-  const spec = acpConfigurationSpec("startup-modern-model");
-  const adapter = new AcpAdapter("antigravity", spec);
-  t.after(() => Promise.all([probe.close(), adapter.destroy()]));
-  const directory = await probe.query({
-    to: "antigravity", cwd: tmpdir(), model: "selected", specs: { antigravity: spec },
-  });
-  assert.deepEqual(directory.models.map(({ id }) => id), ["base", "selected"]);
-  assert.equal(directory.current_model, "selected");
-  assert.equal(directory.source, "ACP configOptions");
-  await adapter.start({ cwd: tmpdir() });
-  const execution = once(adapter, "event");
-  await adapter.configure({ model: "selected" });
-  assert.deepEqual((await execution)[0].data.applied, { model: "selected", reasoning_effort: "low" });
-});
-
-test("ACP requires a modern setting reply to confirm the option even when the legacy model matches", async (t) => {
-  const adapter = new AcpAdapter("antigravity", acpConfigurationSpec("modern-ack-loses-model"));
-  t.after(() => adapter.destroy());
-  await adapter.start({ cwd: tmpdir() });
-  await assert.rejects(adapter.configure({ model: "selected" }), /EXECUTION_MISMATCH: model/);
-});
-
-test("ACP cannot publish a new session after a later foreign update in its reply chunk", async (t) => {
-  const adapter = new AcpAdapter("dsh", acpConfigurationSpec("startup-wrong-session"));
-  t.after(() => adapter.destroy());
-  const sessions = [];
-  adapter.on("event", ({ type, data }) => { if (type === "session") sessions.push(data); });
-  await assert.rejects(adapter.start({ cwd: tmpdir() }), /RESUME_ID_MISMATCH/);
-  assert.deepEqual(sessions, []);
-});
-
-function acpPromptFixture(t) {
-  const adapter = new AcpAdapter("dsh", { ...spec, args: ["-e", `
-    const input = require("node:readline").createInterface({ input: process.stdin });
-    const sessionId = "fixture-session";
-    const approvals = {};
-    const write = (...messages) => process.stdout.write(messages.map((m) => JSON.stringify(m)).join("\\n") + "\\n");
-    const update = (update) => ({ method: "session/update", params: { sessionId, update } });
-    const text = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
-    const tool = (toolCallId) => update({ sessionUpdate: "tool_call", toolCallId, title: toolCallId });
-    const usage = (used) => update({ sessionUpdate: "usage_update", used, size: 1000 });
-    const ask = (id, idToApprove = sessionId) => ({
-      id, method: "session/request_permission",
-      params: { sessionId: idToApprove, options: [{ kind: "allow_once", optionId: "once" }] },
-    });
-    input.on("line", (line) => {
-      const request = JSON.parse(line);
-      const reply = (result) => ({ id: request.id, result });
-      if (!request.method) {
-        approvals[request.id] = request.result.outcome;
-        return;
-      }
-      switch (request.method) {
-        case "initialize":
-          return write(reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } }));
-        case "session/new":
-          return write(reply({ sessionId }));
-        case "session/list":
-          return write(reply({ sessions: [{ sessionId }] }));
-        case "session/resume":
-          return write(text("history"), tool("history-tool"), usage(90), reply({}));
-        case "fixture/idle":
-          return write(ask("idle"), reply({}));
-        case "fixture/approvals":
-          return write(reply(approvals));
-        case "session/prompt":
-          if (request.params.prompt[0].text === "wait for shutdown")
-            return write(text("ready"));
-          if (request.params.prompt[0].text === "wrong-session update") {
-            const foreign = text("unverified");
-            foreign.params.sessionId = "another-session";
-            return write(foreign, text("never visible"), reply({ stopReason: "end_turn" }));
-          }
-          return write(
-            ask("active"),
-            ask("other", "another-session"),
-            text("current"),
-            tool("current-tool"),
-            usage(11),
-            reply({ stopReason: "end_turn", usage: { totalTokens: 7 } }),
-            text("after-response"),
-            tool("after-tool"),
-            usage(100),
-            ask("after"),
-          );
-        case "session/cancel":
-          return write(ask("after-cancel"), text("after cancel"));
-      }
-    });
-  `, "--"] });
-  t.after(() => adapter.destroy());
-  return adapter;
-}
-
-test("ACP projects updates only before the active prompt response", async (t) => {
-  const adapter = acpPromptFixture(t);
-  const events = [];
-  adapter.on("event", (event) => events.push(event));
-  await adapter.start({ cwd: tmpdir(), sessionId: "fixture-session" });
-  const result = await adapter.send("new task");
-  assert.equal(result.text, "current");
-  assert.equal(result.usage.tokens, 7);
-  assert.deepEqual(events.filter((event) => event.type === "text").map(({ data }) => data.text), ["current"]);
-  assert.deepEqual(events.filter((event) => event.type === "tool").map(({ data }) => data.toolCallId), ["current-tool"]);
-  assert.deepEqual(events.filter((event) => event.type === "usage").map(({ data }) => data.context_used), [11]);
-  assert.deepEqual(
-    events.filter((event) => event.type === "native").map(({ data }) => data.params.update.sessionUpdate),
-    ["agent_message_chunk", "tool_call", "usage_update"],
-  );
-});
-
-test("ACP grants approval only for the session in an active prompt", async (t) => {
-  const adapter = acpPromptFixture(t);
-  const approvals = [];
-  adapter.on("event", (event) => {
-    if (event.type === "approval") approvals.push(event.data.granted);
-  });
-  await adapter.start({ cwd: tmpdir() });
-  await adapter.rpc.request("fixture/idle");
-  await adapter.send("new task");
-  assert.deepEqual(await adapter.rpc.request("fixture/approvals"), {
-    idle: { outcome: "cancelled" },
-    active: { outcome: "selected", optionId: "once" },
-    other: { outcome: "cancelled" },
-    after: { outcome: "cancelled" },
-  });
-  assert.deepEqual(approvals, [true]);
-});
-
-test("ACP keeps the first session mismatch and leaves native cleanup with the owner", async (t) => {
-  const adapter = acpPromptFixture(t);
-  const output = [];
-  adapter.on("event", (event) => output.push(event.type));
-  await adapter.start({ cwd: tmpdir() });
-  const { rpc } = adapter;
-  await assert.rejects(adapter.send("wrong-session update"), (error) => {
-    assert.equal(error, rpc.terminalError);
-    assert.match(error.message, /^RESUME_ID_MISMATCH expected=fixture-session returned=another-session$/);
-    return true;
-  });
-  assert.equal(rpc.dead, true);
-  assert.deepEqual(output, ["process_started", "session", "process_exit"]);
-  assert.equal(rpc.child.exitCode, null);
-  await adapter.destroy();
-  assert.ok(rpc.child.signalCode || rpc.child.exitCode !== null);
-});
-
-test("ACP closes prompt output and approvals before interrupt and destroy finish", async (t) => {
-  for (const operation of ["interrupt", "destroy"]) {
-    const adapter = acpPromptFixture(t);
-    const { promise: opened, resolve: signalOpen } = Promise.withResolvers();
-    const events = [];
-    adapter.on("event", ({ type, data }) => {
-      if (type === "text") {
-        events.push(data.text);
-        signalOpen();
-      }
-    });
-    await adapter.start({ cwd: tmpdir() });
-    const { rpc } = adapter;
-    const { promise: release, resolve: releaseCleanup } = Promise.withResolvers();
-    const destroy = rpc.destroy.bind(rpc);
-    t.mock.method(rpc, "destroy", async () => {
-      await release;
-      await destroy();
-    });
-    const pending = assert.rejects(adapter.send("wait for shutdown"), /CLI exited/);
-    let stopping;
-    try {
-      await opened;
-      stopping = adapter[operation]();
-      await rpc.request("fixture/idle");
-      const decisions = await rpc.request("fixture/approvals");
-      assert.deepEqual(decisions, {
-        ...(operation === "interrupt" ? { "after-cancel": { outcome: "cancelled" } } : {}),
-        idle: { outcome: "cancelled" },
-      });
-      assert.deepEqual(events, ["ready"]);
-    } finally {
-      releaseCleanup();
-      await (stopping ?? adapter.destroy());
-      await pending;
-    }
+test("a missing executable is rejected before attempting a native launch", (t) => {
+  const spawned = mockBuiltin(t, childProcess, "spawn", () => { throw new Error("unexpected spawn"); });
+  for (const command of [undefined, null, "", 7]) {
+    assert.throws(() => launch({ available: true, command }, []), /CLI unavailable/);
+    assert.throws(() => new Rpc({ available: true, command }, []), /CLI unavailable/);
   }
+  assert.equal(spawned.mock.callCount(), 0);
+  // Explicit commands remain a lower-level diagnostic escape hatch. Only
+  // automatic probes require a discovered installation.
+  const explicit = { command: process.execPath, available: false };
+  assert.throws(() => launch(explicit, []), /unexpected spawn/);
+  assert.throws(() => new Rpc(explicit, []), /unexpected spawn/);
+  assert.equal(spawned.mock.callCount(), 2);
 });
 
-test("Codex waits for the acknowledged turn when an earlier completion arrives first", async (t) => {
-  const adapter = new CodexAdapter({ ...spec, args: ["-e", `
-    const input = require("node:readline").createInterface({ input: process.stdin });
-    const send = (message) => console.log(JSON.stringify(message));
-    input.on("line", (line) => {
-      const request = JSON.parse(line);
-      if (request.id === undefined) return;
-      const reply = (result) => send({ id: request.id, result });
-      if (request.method === "initialize") return reply({});
-      if (request.method === "thread/start") return reply({ thread: { id: "fixture-thread" } });
-      if (request.method === "model/list") return reply({ data: [{ model: "fixture" }] });
-      if (request.method === "turn/start") {
-        for (const [id, totalTokens] of [["earlier", 999], ["current", 11]]) {
-          const target = { threadId: "fixture-thread", turnId: id };
-          send({ method: "item/agentMessage/delta", params: { ...target, delta: id } });
-          send({ method: "thread/tokenUsage/updated", params: {
-            ...target, tokenUsage: { last: { totalTokens } },
-          } });
-          send({
-            method: "turn/completed",
-            params: {
-              threadId: "fixture-thread",
-              turn: { id, status: "completed", items: [] },
-            },
-          });
-        }
-        send({ method: "item/agentMessage/delta", params: {
-          threadId: "fixture-thread", turnId: "current", delta: "late-current",
-        } });
-        send({ method: "thread/tokenUsage/updated", params: {
-          threadId: "fixture-thread", turnId: "current", tokenUsage: { last: { totalTokens: 777 } },
-        } });
-        reply({ turn: { id: "current" } });
-      }
-      if (request.method === "turn/interrupt") reply({});
-    });
-  `, "--"] });
-  t.after(() => adapter.destroy());
-  await adapter.start({ cwd: tmpdir() });
-  await adapter.configure({ model: "fixture" });
-  const updates = [];
-  const interruptAttempts = [];
-  adapter.on("event", ({ type, data }) => {
-    if (type === "text") updates.push(data.text);
-    if (type === "execution" || (type === "native" && data.method === "turn/completed"))
-      interruptAttempts.push(adapter.notifyInterrupt());
-  });
-  const result = await adapter.send("fixture request");
-  assert.equal(result.text, "current");
-  assert.equal(result.usage.tokens, 11);
-  assert.deepEqual(updates, ["current"]);
-  assert.deepEqual(interruptAttempts, [undefined, undefined]);
-  assert.equal(adapter.turnId, null);
-});
-
-function codexSettingsFixture(t, initialModel = "model-a", threadModel) {
-  const adapter = new CodexAdapter({ ...spec, args: ["-e", `
-    const input = require("node:readline").createInterface({ input: process.stdin });
-    const threadId = "configuration-thread";
-    const models = [
-      { model: "model-a", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
-      { model: "model-b", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
-    ];
-    const initialModel = ${JSON.stringify(initialModel)};
-    const threadModel = ${JSON.stringify(threadModel)};
-    let currentModel = initialModel || threadModel || "model-a";
-    let nextTurn = 0;
-    let hold;
-    let lastRequest;
-    const write = (frame) => console.log(JSON.stringify(frame));
-    function accept(id, params) {
-      currentModel = params.model || currentModel;
-      const turn = { id: "turn-" + ++nextTurn, status: "completed", items: [
-        { type: "agentMessage", text: currentModel + ":" + (params.effort || "") },
-      ] };
-      write({ id, result: { turn: { id: turn.id } } });
-      write({ method: "turn/completed", params: { threadId, turn } });
-    }
-    input.on("line", (line) => {
-      const { id, method, params } = JSON.parse(line);
-      const reply = (result) => write({ id, result });
-      switch (method) {
-        case "initialize":
-          return reply({});
-        case "thread/start":
-          return reply({ thread: { id: threadId, model: threadModel }, model: initialModel });
-        case "model/list":
-          return reply({ data: models });
-        case "turn/start":
-          lastRequest = params;
-          if (params.input[0].text === "hold") {
-            hold = { id, params };
-            return;
-          }
-          if (params.input[0].text === "reject")
-            return write({ id, error: { code: -32001, message: "fixture rejected turn" } });
-          return accept(id, params);
-        case "fixture/last-turn":
-          return reply(lastRequest);
-        case "fixture/release":
-          accept(hold.id, hold.params);
-          return reply({});
-      }
-    });
-  `, "--"] });
-  t.after(() => adapter.destroy());
-  return adapter;
-}
-
-test("Codex verifies effort against the model accepted on an earlier turn", async (t) => {
-  const adapter = codexSettingsFixture(t);
-  await adapter.start({ cwd: tmpdir() });
-  await adapter.configure({ model: "model-b" });
-  assert.equal((await adapter.send("switch")).text, "model-b:");
-  await adapter.configure({ reasoning_effort: "high" });
-  assert.equal((await adapter.send("sticky")).text, "model-b:high");
-  const last = await adapter.rpc.request("fixture/last-turn");
-  assert.equal(last.model, undefined);
-  assert.equal(last.effort, "high");
-  await adapter.configure({ model: "model-a" });
-  await assert.rejects(adapter.send("reject"), /fixture rejected turn/);
-  await adapter.configure({ reasoning_effort: "high" });
-  await assert.rejects(adapter.configure({ reasoning_effort: "low" }), /UNSUPPORTED_REASONING_EFFORT/);
-});
-
-test("Codex records the execution of the acknowledged turn when a later configuration is ready", async (t) => {
-  const adapter = codexSettingsFixture(t);
-  const reports = [];
-  adapter.on("event", ({ type, data }) => { if (type === "execution") reports.push(data); });
-  await adapter.start({ cwd: tmpdir() });
-  await adapter.configure({ model: "model-a", reasoning_effort: "low" });
-  const held = adapter.send("hold");
-  await adapter.configure({ model: "model-b", reasoning_effort: "high" });
-  await adapter.rpc.request("fixture/release");
-  await held;
-  assert.deepEqual(reports[0].requested, { model: "model-a", reasoning_effort: "low" });
-  assert.deepEqual(reports[0].applied, reports[0].requested);
-  assert.equal((await adapter.send("next")).text, "model-b:high");
-
-  await adapter.configure({ model: "model-a", reasoning_effort: "low" });
-  const returningToA = adapter.send("hold");
-  await adapter.configure({ reasoning_effort: "high" });
-  await adapter.rpc.request("fixture/release");
-  await returningToA;
-  await assert.rejects(adapter.send("stale effort"), /UNSUPPORTED_REASONING_EFFORT: high/);
-  const last = await adapter.rpc.request("fixture/last-turn");
-  assert.equal(last.input[0].text, "hold");
-});
-
-test("Codex does not use the directory default to validate another configured model", async (t) => {
-  const adapter = codexSettingsFixture(t, "unlisted");
-  await adapter.start({ cwd: tmpdir() });
-  await assert.rejects(adapter.configure({ reasoning_effort: "low" }), /UNSUPPORTED_MODEL: unlisted/);
-  await adapter.configure({ model: "model-b", reasoning_effort: "high" });
-  assert.equal((await adapter.send("explicit model")).text, "model-b:high");
-});
-
-test("Codex sends the validated default only when the native thread reports no model", async (t) => {
-  const unspecified = codexSettingsFixture(t, null);
-  const reports = [];
-  unspecified.on("event", ({ type, data }) => { if (type === "execution") reports.push(data); });
-  await unspecified.start({ cwd: tmpdir() });
-  await unspecified.configure({ reasoning_effort: "low" });
-  assert.equal((await unspecified.send("default model")).text, "model-a:low");
-  assert.equal((await unspecified.rpc.request("fixture/last-turn")).model, "model-a");
-  assert.deepEqual(reports.at(-1).requested, { reasoning_effort: "low" });
-  assert.deepEqual(reports.at(-1).applied, { model: "model-a", reasoning_effort: "low" });
-
-  const configured = codexSettingsFixture(t, null, "model-b");
-  await configured.start({ cwd: tmpdir() });
-  await configured.configure({ reasoning_effort: "high" });
-  assert.equal((await configured.send("thread model")).text, "model-b:high");
-  assert.equal((await configured.rpc.request("fixture/last-turn")).model, undefined);
+test("invalid process ids cannot reach a native helper, group signal or child fallback", async (t) => {
+  const forbidden = () => { throw new Error("unexpected termination attempt"); };
+  const helper = mockBuiltin(t, childProcess, "spawn", forbidden);
+  const signal = t.mock.method(process, "kill", forbidden);
+  const child = { exitCode: null, signalCode: null, kill: forbidden };
+  await killTree(undefined);
+  await killTree(child);
+  for (const pid of [0, -123, 1, 3.2, NaN, "21", 2 ** 31, process.pid]) {
+    await assert.rejects(killTree({ ...child, pid }), /PROCESS_TREE_TERMINATION_UNCONFIRMED/);
+  }
+  assert.equal(helper.mock.callCount(), 0);
+  assert.equal(signal.mock.callCount(), 0);
 });
 
 test("a stalled Windows tree terminator falls back and confirms worker exit", {
@@ -508,13 +54,12 @@ test("a stalled Windows tree terminator falls back and confirms worker exit", {
 }, async (t) => {
   let helper, helperExited;
   const spawnChild = spawn;
-  t.mock.method(childProcess, "spawn", (command, args, options) => {
+  mockBuiltin(t, childProcess, "spawn", (command, args, options) => {
     if (command !== "taskkill.exe") return spawnChild(command, args, options);
     helper = spawnChild(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
     helperExited = new Promise((resolve) => helper.once("exit", resolve));
     return helper;
   });
-  syncBuiltinESMExports();
   const ready = Promise.withResolvers();
   const worker = launch(spec, ["-e", `
     const child = require("node:child_process").spawn(process.execPath,
@@ -524,8 +69,6 @@ test("a stalled Windows tree terminator falls back and confirms worker exit", {
   `], { onLine: (line) => ready.resolve(Number(line)) });
   const workerExited = once(worker, "exit");
   t.after(async () => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
     helper?.kill();
     worker.kill();
     await Promise.allSettled([helperExited, workerExited]);
@@ -535,21 +78,10 @@ test("a stalled Windows tree terminator falls back and confirms worker exit", {
     ready.promise,
     workerExited.then(() => assert.fail("native worker exited during startup")),
   ]);
-  await Promise.race([
-    killTree(worker),
-    delay(7000, "tree terminator missed its deadline", { ref: false }).then(assert.fail),
-  ]);
+  assert.equal(processPresence(descendant), "running");
+  await waitForStep(killTree(worker), "tree terminator missed its deadline", 7000);
   await Promise.all([helperExited, workerExited]);
-  const deadline = AbortSignal.timeout(2000);
-  while (true) {
-    try {
-      process.kill(descendant, 0);
-    } catch (error) {
-      assert.equal(error.code, "ESRCH");
-      break;
-    }
-    await delay(20, undefined, { signal: deadline });
-  }
+  await waitForFixtureExit(descendant, 2000);
 });
 
 test("unconfirmed worker termination releases exit listeners and remains retryable", {
@@ -560,14 +92,13 @@ test("unconfirmed worker termination releases exit listeners and remains retryab
   const workerExited = new Promise((resolve) => worker.once("exit", resolve));
   const spawnChild = spawn;
   let helperExit = 0;
-  t.mock.method(childProcess, "spawn", (command, args, options) =>
+  mockBuiltin(t, childProcess, "spawn", (command, args, options) =>
     command === "taskkill.exe"
       ? spawnChild(process.execPath, ["-e", `process.exit(${helperExit})`], options)
       : spawnChild(command, args, options));
-  syncBuiltinESMExports();
   t.after(async () => {
     t.mock.restoreAll();
-    syncBuiltinESMExports();
+    restoreBuiltins(t);
     worker.kill();
     await workerExited;
   });
@@ -590,7 +121,7 @@ test("unconfirmed worker termination releases exit listeners and remains retryab
   assert.deepEqual(listenerCounts(), originalCounts);
 
   t.mock.restoreAll();
-  syncBuiltinESMExports();
+  restoreBuiltins(t);
   await killTree(worker);
   await workerExited;
 });
@@ -600,32 +131,38 @@ for (const rootExits of [false, true]) {
     skip: process.platform !== "win32",
     timeout: 12000,
   }, async (t) => {
+    const cwd = fixtureDirectory("ab-desktop-tree-");
+    // The leaf must outlive a root that exits during taskkill. Let it
+    // release itself at teardown without signalling a PID from test data.
+    const leafCode = `
+      const { existsSync, writeFileSync } = require("node:fs");
+      writeFileSync("leaf.pid", String(process.pid));
+      setInterval(() => { if (existsSync("release")) process.exit(0); }, 20);
+      setTimeout(() => process.exit(1), 30000);
+    `;
     const root = spawn(process.execPath, ["-e", `
       const leaf = require("node:child_process").spawn(process.execPath,
-        ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
-      console.log(leaf.pid);
+        ["-e", ${JSON.stringify(leafCode)}], { detached: true, windowsHide: true, stdio: "ignore" });
       leaf.unref();
       process.stdin.resume();
       process.stdin.once("end", () => process.exit(0));
       setInterval(() => {}, 1000);
-    `], { detached: true, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    `], { cwd, detached: true, windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
     const spawnChild = spawn;
     let pid;
     t.after(async () => {
       t.mock.restoreAll();
-      syncBuiltinESMExports();
-      await killTree(root);
-      if (!pid) return;
+      restoreBuiltins(t);
       try {
-        process.kill(pid);
-      } catch (error) {
-        if (error.code !== "ESRCH") throw error;
+        await killTree(root);
+      } finally {
+        writeFileSync(join(cwd, "release"), "", { flag: "wx" });
+        if (pid) await waitForFixtureExit(pid, 2000);
       }
     });
-    const [leafPid] = await once(root.stdout, "data");
-    pid = Number(leafPid);
-    assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    t.mock.method(childProcess, "spawn", (command, args, options) => {
+    pid = await waitForPidMarker(join(cwd, "leaf.pid"), { timeout: 3000 });
+    assert.equal(processPresence(pid), "running");
+    mockBuiltin(t, childProcess, "spawn", (command, args, options) => {
       if (command !== "taskkill.exe") return spawnChild(command, args, options);
       if (!rootExits) return spawnChild(process.execPath, ["-e", "process.exit(1)"], options);
       const helper = spawnChild(process.execPath, [
@@ -635,29 +172,230 @@ for (const rootExits of [false, true]) {
       root.stdin.end();
       return helper;
     });
-    syncBuiltinESMExports();
     const fallback = t.mock.method(root, "kill");
     await assert.rejects(killTree(root, { requireWindowsTree: true }), {
       message: `PROCESS_TREE_TERMINATION_UNCONFIRMED: ${root.pid}`,
     });
     assert.equal(fallback.mock.callCount(), 0);
     assert.equal(root.exitCode, rootExits ? 0 : null);
-    assert.doesNotThrow(() => process.kill(pid, 0));
+    assert.equal(processPresence(pid), "running");
 
     if (!rootExits) {
       t.mock.restoreAll();
-      syncBuiltinESMExports();
+      restoreBuiltins(t);
       await killTree(root, { requireWindowsTree: true });
-      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      assert.equal(processPresence(pid), "exited");
     }
   });
 }
 
+test("a worker gets one effective parent and CLI mode without shadowing the scoped grant", (t) => {
+  const spawned = mockBuiltin(t, childProcess, "spawn", lineStreams);
+  const overrides = {
+    ELECTRON_RUN_AS_NODE: "1", electron_run_as_node: "shadow",
+    agentsbridge_parent_pid: "stale", AGENTSBRIDGE_PARENT_PID: "also-stale",
+    agentsbridge_token: "older", AGENTSBRIDGE_TOKEN: "scoped",
+    AGENTSBRIDGE_AGENT: "kimi", AGENTSBRIDGE_COLLAB_ID: "current",
+    AGENTSBRIDGE_EPOCH: "1", AGENTSBRIDGE_URL: "endpoint",
+    MESH_DEPTH: "2", AB_UNRELATED_OPTION: "kept",
+  };
+  launch(spec, [], { env: overrides });
+  const { env } = spawned.mock.calls[0].arguments[2];
+  assert.equal(env.AGENTSBRIDGE_PARENT_PID, String(process.pid));
+  assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(env.AGENTSBRIDGE_TOKEN, "scoped");
+  assert.equal(env.MESH_DEPTH, "2");
+  assert.equal(env.AB_UNRELATED_OPTION, "kept");
+  for (const key of ["electron_run_as_node", "agentsbridge_parent_pid", "agentsbridge_token"])
+    assert.equal(env[key], process.platform === "win32" ? undefined : overrides[key]);
+  assert.equal(overrides.AGENTSBRIDGE_PARENT_PID, "also-stale");
+  for (const key of ["AGENTSBRIDGE_URL", "AGENTSBRIDGE_TOKEN", "AGENTSBRIDGE_AGENT",
+    "AGENTSBRIDGE_EPOCH", "AGENTSBRIDGE_COLLAB_ID", "MESH_DEPTH"]) {
+    launch(spec, [], { env: { ...overrides, [key]: undefined } });
+    const probe = spawned.mock.calls.at(-1).arguments[2].env;
+    assert.equal(probe.AGENTSBRIDGE_TOKEN, undefined);
+    assert.equal(probe.MESH_DEPTH, undefined);
+    assert.equal(probe.AGENTSBRIDGE_DIAGNOSTIC, "1");
+  }
+});
+
 function lineStreams() {
   const child = new EventEmitter();
+  child.stdin = new EventEmitter();
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   return child;
+}
+
+function transport(write) {
+  const child = lineStreams();
+  child.stdin.write = write;
+  return new JsonlRpc(child);
+}
+
+test("a synchronous pipe throw is terminal even when its value is falsy or has no string form", async () => {
+  for (const reason of [undefined, null, false, 0, "", Object.create(null)]) {
+    const rpc = transport(() => { throw reason; });
+    const request = rpc.request("first", {}, 100).catch((error) => error);
+    const notification = rpc.notify("second").catch((error) => error);
+    const error = await request;
+    assert.equal(error, rpc.terminalError);
+    assert.ok(error instanceof Error);
+    assert.equal(error.cause, reason);
+    assert.equal(await notification, error);
+    assert.equal(rpc.dead, true);
+  }
+});
+
+test("serialization and response hook failures stay local and return a usable error", async () => {
+  const rpc = transport((_frame, done) => done());
+  const params = { toJSON() { throw null; } };
+  await assert.rejects(rpc.request("serialize", params), (error) => error instanceof Error && error.cause === null);
+  await assert.rejects(rpc.notify("serialize", params), (error) => error instanceof Error && error.cause === null);
+  const request = rpc.request("observe", {}, 100, { onResponse() { throw false; } });
+  rpc.child.stdout.emit("data", Buffer.from('{"id":2,"result":true}\n'));
+  await assert.rejects(request, (error) => error instanceof Error && error.cause === false);
+  assert.equal(rpc.dead, false);
+});
+
+test("an unsent request cannot accept an early reply during or after failed serialization", async () => {
+  for (const phase of ["during", "after"]) {
+    let writes = 0;
+    const rpc = transport(() => { writes++; });
+    const reply = () => rpc.child.stdout.emit("data", Buffer.from('{"id":1,"result":"wrong"}\n'));
+    const failure = new Error("invalid parameters");
+    const request = rpc.request("serialize", {
+      toJSON() {
+        if (phase === "during") reply();
+        throw failure;
+      },
+    });
+    if (phase === "after") reply();
+    await assert.rejects(request, (error) => error === failure);
+    assert.equal(writes, 0);
+    assert.equal(rpc.dead, false);
+  }
+});
+
+test("request diagnostics cannot change the next id or clear a live timer", async () => {
+  const rpc = transport((_frame, done) => done());
+  const pending = rpc.request("first", {}, 500);
+  assert.equal(rpc.pending, undefined);
+  assert.equal(rpc.pendingCount, 1);
+  assert.throws(() => { rpc.next = 0; }, TypeError);
+  assert.throws(() => { rpc.pendingCount = 0; }, TypeError);
+  rpc.child.stdout.emit("data", Buffer.from('{"id":1,"result":"matched"}\n'));
+  assert.equal(await pending, "matched");
+  assert.equal(rpc.pendingCount, 0);
+  assert.equal(rpc.next, 1);
+});
+
+test("raw and response observers cannot redirect a request or alter the accepted result", async () => {
+  const rpc = transport((_frame, done) => done());
+  const observed = [];
+  rpc.on("raw", (frame) => {
+    frame.id = 0;
+    frame.result.values.push("raw");
+  });
+  rpc.on("raw", (frame) => observed.push([frame.id, frame.result.values]));
+  const request = rpc.request("read", {}, 250, {
+    onResponse(frame) {
+      frame.error = { message: "invented" };
+      frame.result.values.push("hook");
+    },
+  });
+  rpc.child.stdout.emit("data", Buffer.from('{"id":1,"result":{"values":["original"]}}\n'));
+  assert.deepEqual(await request, { values: ["original"] });
+  assert.deepEqual(observed, [[1, ["original"]]]);
+});
+
+test("notification consumers keep independent parameters and native diagnostics are snapshots", () => {
+  const rpc = transport((_frame, done) => done());
+  const seen = [];
+  rpc.once("notification", (frame) => { frame.params.nested.value = "changed"; });
+  rpc.on("notification", (frame) => seen.push(frame.params.nested.value));
+  rpc.child.stdout.emit("data", Buffer.from('{"method":"update","params":{"nested":{"value":"original"}}}\n'));
+  rpc.child.stderr.emit("data", Buffer.from("original\n"));
+  rpc.stderr.push("unexpected");
+  assert.deepEqual(seen, ["original"]);
+  assert.deepEqual(rpc.stderr, ["original"]);
+  assert.throws(() => { rpc.child = lineStreams(); }, TypeError);
+  rpc.confirmExit(1);
+  assert.equal(rpc.terminalError.message, "CLI exited 1: original");
+});
+
+test("a broken terminal observer cannot hide connection loss from the other listeners", async (t) => {
+  const rpc = transport(() => false);
+  const seen = [];
+  const audit = t.mock.method(console, "error", () => {});
+  const pending = rpc.request("wait").catch((error) => error);
+  const failure = new Error("pipe closed");
+  rpc.once("dead", () => { throw new Error("observer failed"); });
+  rpc.once("dead", async () => { throw new Error("delayed failure"); });
+  rpc.on("dead", (error) => seen.push(error));
+  rpc.invalidate(failure);
+  rpc.confirmExit(1);
+  assert.equal(await pending, failure);
+  assert.deepEqual(seen, [failure]);
+  await Promise.resolve();
+  assert.equal(audit.mock.callCount(), 2);
+});
+
+test("a response that exceeds the error formatter stack still rejects its request", async () => {
+  const rpc = transport((_frame, done) => done());
+  const request = rpc.request("deep", {}, 500);
+  const nested = "[".repeat(30000) + "0" + "]".repeat(30000);
+  rpc.child.stdout.emit("data", Buffer.from('{"id":1,"error":' + nested + '}\n'));
+  await assert.rejects(request, Error);
+  assert.equal(rpc.pendingCount, 0);
+  assert.equal(rpc.dead, false);
+});
+
+test("a response can settle before a pending write and timed out ids cannot receive a later reply", async () => {
+  const callbacks = [];
+  const rpc = transport((_frame, done) => { callbacks.push(done); return false; });
+  const seen = [];
+  const pending = rpc.request("late", {}, 10, { onResponse() { seen.push("late"); } });
+  await assert.rejects(pending, /RPC timeout: late/);
+  const next = rpc.request("early", {}, 200, { onResponse() { seen.push("early"); } });
+  rpc.child.stdout.emit("data", Buffer.from('{"id":1,"result":0}\n{"id":2,"result":1}\n'));
+  assert.equal(await next, 1);
+  assert.deepEqual(seen, ["early"]);
+  for (const done of callbacks) done();
+  assert.equal(rpc.dead, false);
+});
+
+for (const pipe of ["stdin", "stdout", "stderr"]) {
+  test(`native line consumers see ${pipe} failures through the transport`, () => {
+    const child = lineStreams();
+    const seen = [];
+    const failure = new Error("fixture pipe failure");
+    child.on("protocolError", (error) => seen.push(error));
+    observeProcessLines(child, () => {}, () => {});
+    child[pipe].emit("error", failure);
+    assert.deepEqual(seen, [failure]);
+  });
+
+  test(`RPC settles outstanding writes and reads when ${pipe} fails`, async () => {
+    const rpc = transport(() => false);
+    const { child } = rpc;
+    const failure = new Error("broken pipe");
+    const response = rpc.request("test").catch((error) => error);
+    const notification = rpc.notify("test").catch((error) => error);
+    const failures = [];
+    rpc.on("dead", (error) => failures.push(error));
+    try {
+      child[pipe].emit("error", failure);
+      assert.equal(rpc.terminalError, failure);
+      child.stderr.emit("error", new Error("later"));
+      child.emit("close", 1);
+      assert.equal(await response, failure);
+      assert.equal(await notification, failure);
+      assert.deepEqual(failures, [failure]);
+    } finally {
+      rpc.invalidate(new Error("fixture cleanup"));
+    }
+  });
 }
 
 test("native framing preserves UTF-8, CRLF, empty lines and an unterminated tail", () => {
@@ -711,112 +449,19 @@ test("native framing accepts 8 MiB and drops further output only from a stream t
   assert.deepEqual(errors, ["JSONL line exceeds 8 MiB"]);
 });
 
-test("ACP resume stops at the matching page and rejects exhausted or repeating session lists", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "ab-acp-session-list-"));
-  const fixture = join(root, "provider.mjs");
-  writeFileSync(fixture, `
-    import { appendFileSync } from "node:fs";
-    import { createInterface } from "node:readline";
-    const scenario = process.argv[2];
-    let pages = 0;
-    for await (const line of createInterface({ input: process.stdin })) {
-      const { id, method, params } = JSON.parse(line);
-      const response = { jsonrpc: "2.0", id };
-      if (method === "initialize") {
-        response.result = { protocolVersion: 1, agentCapabilities: {
-          sessionCapabilities: { list: {}, resume: {} },
-        } };
-      } else {
-        appendFileSync("requests.log", JSON.stringify({ method, params }) + "\\n");
-        if (method === "session/list" && ++pages <= 2) {
-          response.result = {
-            sessions: pages === 2 && scenario === "found" ? [{ sessionId: "remembered" }] : [],
-            nextCursor: pages === 2 && scenario === "missing" ? null : "next",
-          };
-        } else if (method === "session/resume") {
-          console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
-            sessionId: params.sessionId,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "restored" } },
-          } }));
-          response.result = { sessionId: params.sessionId };
-        } else {
-          response.error = { code: -32001, message: "unexpected fixture request" };
-        }
-      }
-      console.log(JSON.stringify(response));
-    }
-  `);
-  for (const [scenario, expectedError] of [
-    ["found", null],
-    ["missing", "RESUME_NOT_FOUND: remembered"],
-    ["looping", "ACP_SESSION_CURSOR_REPEATED"],
-  ]) {
-    await t.test(scenario, async (scenarioTest) => {
-      const cwd = join(root, scenario);
-      mkdirSync(cwd);
-      const adapter = new AcpAdapter("dsh", { ...spec, args: [fixture, scenario] });
-      scenarioTest.after(() => adapter.destroy());
-      const started = adapter.start({ cwd, sessionId: "remembered" });
-      if (expectedError) await assert.rejects(started, { message: expectedError });
-      else assert.equal(await started, "remembered");
-      const requests = readFileSync(join(cwd, "requests.log"), "utf8").trim().split("\n").map(JSON.parse);
-      const expected = [
-        { method: "session/list", params: { cwd } },
-        { method: "session/list", params: { cwd, cursor: "next" } },
-      ];
-      if (!expectedError)
-        expected.push({ method: "session/resume", params: { cwd, sessionId: "remembered", mcpServers: [] } });
-      assert.deepEqual(requests, expected);
-    });
-  }
-});
-
-test("ACP identity confirmation responds to native acknowledgement, exit, and timeout", async (t) => {
-  const cwd = mkdtempSync(join(tmpdir(), "ab-acp-identity-wait-"));
-  const script = fileURLToPath(new URL("./fixtures/fake-cli.mjs", import.meta.url));
-  for (const mode of ["resume_delayed", "resume_exit", "resume_no_ack"]) {
-    await t.test(mode, { timeout: 10000 }, async (scenario) => {
-      const adapter = new AcpAdapter("kimi", { ...spec, args: [script] });
-      scenario.after(() => adapter.destroy());
-      const events = [];
-      let exitedAt;
-      adapter.on("event", (event) => {
-        events.push(event);
-        if (event.type === "process_exit") exitedAt = performance.now();
-      });
-      const sessionId = "fake-session-001";
-      const started = adapter.start({ cwd, sessionId, env: { FAKE_MODE: mode, FAKE_SESSION: sessionId } });
-      if (mode === "resume_delayed") {
-        assert.equal(await started, sessionId);
-        assert.deepEqual(events.filter(({ type }) => type === "session").map(({ data }) => data), [
-          { session_id: sessionId, resumed: true, verified: true },
-        ]);
-      } else if (mode === "resume_exit") {
-        await assert.rejects(started, (error) => {
-          assert.match(error.message, /^RESUME_ID_UNVERIFIABLE: CLI exited/);
-          assert.match(error.cause.message, /fixture exited after resume/);
-          return true;
-        });
-        assert.ok(performance.now() - exitedAt < 1000);
-      } else {
-        await assert.rejects(started, { message: "RESUME_ID_UNVERIFIABLE: no session-tagged acknowledgement" });
-        assert.equal(exitedAt, undefined);
-      }
-      if (mode !== "resume_delayed") assert.ok(events.every(({ type }) => type !== "session"));
-    });
-  }
-});
-
 test("direct MCP smoke transport works with a malformed native manifest", async () => {
-  const root = mkdtempSync(join(tmpdir(), "ab-direct-mcp-"));
+  const root = fixtureDirectory("ab-direct-mcp-");
   for (const path of [
+    "native/process-tree.mjs",
     "integration/smoke-rpc.mjs",
-    "integration/shared.mjs",
+    "src/bridge/discover.mjs",
+    "src/bridge/launch-environment.mjs",
     "src/bridge/process.mjs",
     "src/bridge/process-transport.mjs",
     "src/bridge/line-framing.mjs",
     "src/bridge/native-helpers.mjs",
-    "src/bridge/file-publication.mjs",
+    "src/bridge/json-object.mjs",
+    "src/bridge/system-errors.mjs",
   ]) {
     const destination = join(root, path);
     mkdirSync(dirname(destination), { recursive: true });
@@ -838,7 +483,7 @@ test("direct MCP smoke transport works with a malformed native manifest", async 
   try {
     assert.deepEqual(await client.request("fixture.echo", { ok: true }, 2000), { ok: true });
   } finally {
-    await client.close();
+    await client.destroy();
   }
   assert.equal(client.child.exitCode, 0);
 });
@@ -901,7 +546,7 @@ for (const trigger of ["malformed frame", "raw listener"]) {
       observed.push(["raw", frame.method]);
       if (trigger === "raw listener") child.emit("protocolError", listenerFailure);
     });
-    rpc.on("message", ({ method }) => observed.push(["message", method]));
+    rpc.on("notification", ({ method }) => observed.push(["notification", method]));
     const pending = assert.rejects(rpc.request("fixture.pending"), (error) => {
       assert.equal(error, rpc.terminalError);
       if (trigger === "raw listener") assert.equal(error, listenerFailure);
@@ -910,7 +555,7 @@ for (const trigger of ["malformed frame", "raw listener"]) {
     });
     await Promise.all([pending, closed]);
     const expected = [["raw", "fixture.first"]];
-    if (trigger === "malformed frame") expected.push(["message", "fixture.first"]);
+    if (trigger === "malformed frame") expected.push(["notification", "fixture.first"]);
     assert.deepEqual(observed, expected);
     assert.deepEqual(rpc.stderr, ["fixture stderr remains available"]);
   });
@@ -934,7 +579,7 @@ test("closed RPC requests and notifications retain the original transport failur
   await assert.rejects(rpc.request("fixture.late"), (error) => error === failure);
   await assert.rejects(rpc.notify("fixture.late"), (error) => error === failure);
   assert.equal(rpc.next, sequence);
-  assert.equal(rpc.pending.size, 0);
+  assert.equal(rpc.pendingCount, 0);
 });
 
 test("confirmed native exit settles pending RPC before stdio closes", async (t) => {
@@ -949,7 +594,7 @@ test("confirmed native exit settles pending RPC before stdio closes", async (t) 
   try {
     await rpc.destroy();
     assert.equal(rpc.dead, true);
-    assert.equal(rpc.pending.size, 0);
+    assert.equal(rpc.pendingCount, 0);
     assert.equal(await pending, rpc.terminalError);
     assert.match(rpc.terminalError.message, /^CLI exited/);
   } finally {
@@ -958,9 +603,8 @@ test("confirmed native exit settles pending RPC before stdio closes", async (t) 
   }
 });
 
-test("destroy during a failed native spawn retains the spawn error", async (t) => {
-  const parent = mkdtempSync(join(tmpdir(), "ab-rpc-spawn-failure-"));
-  t.after(() => rmSync(parent, { recursive: true, force: true }));
+test("destroy during a failed native spawn retains the spawn error", async () => {
+  const parent = fixtureDirectory("ab-rpc-spawn-failure-");
   const rpc = new Rpc(spec, ["-e", ""], { cwd: join(parent, "missing") });
   const pending = rpc.request("fixture.startup").catch((error) => error);
   await rpc.destroy();
@@ -983,6 +627,36 @@ test("RPC skips writing when local serialization observes a terminal failure", a
   assert.equal(write.mock.callCount(), 0);
 });
 
+for (const stage of ["raw", "request", "notification"]) {
+  test(`RPC isolates a synchronous ${stage} listener failure and ignores later frames`, async (t) => {
+    const rpc = idleRpc(t);
+    const failure = new Error("fixture listener failed");
+    const seen = [];
+    const failures = [];
+    rpc.on("dead", (error) => failures.push(error));
+    rpc.on(stage, (frame) => {
+      seen.push(frame.method);
+      throw failure;
+    });
+    const first = rpc.request("fixture.first").catch((error) => error);
+    const second = rpc.request("fixture.second").catch((error) => error);
+    const frames = [
+      { method: "fixture.frame", ...(stage === "request" && { id: "call" }) },
+      { id: rpc.next, result: "too late" },
+      { method: "fixture.later" },
+    ];
+    rpc.child.stdout.emit("data", Buffer.from(frames.map((frame) => JSON.stringify(frame) + "\n").join("")));
+    rpc.child.emit("protocolError", new Error("secondary failure"));
+    assert.equal(await first, failure);
+    assert.equal(await second, failure);
+    assert.equal(rpc.terminalError, failure);
+    assert.equal(rpc.pendingCount, 0);
+    assert.deepEqual(failures, [failure]);
+    assert.deepEqual(seen, ["fixture.frame"]);
+    await assert.rejects(rpc.request("fixture.closed"), (error) => error === failure);
+  });
+}
+
 test("RPC response observation preserves the first transport failure", async (t) => {
   const rpc = idleRpc(t);
   const terminalError = new Error("fixture invalidated the connection");
@@ -994,7 +668,7 @@ test("RPC response observation preserves the first transport failure", async (t)
   });
   rpc.child.stdout.emit("data", Buffer.from(JSON.stringify({ id: rpc.next, result: {} }) + "\n"));
   await assert.rejects(request, (error) => error === terminalError);
-  assert.equal(rpc.pending.size, 0);
+  assert.equal(rpc.pendingCount, 0);
 });
 
 for (const { name, packet, transportMethod, create } of [
@@ -1088,10 +762,7 @@ test("CLI termination settles writes that never completed", async (t) => {
   );
   try {
     await rpc.destroy();
-    const outcome = await Promise.race([
-      notification,
-      delay(500, "still waiting"),
-    ]);
+    const outcome = await waitForStep(notification, "the pending write did not settle on shutdown", 500);
     assert.ok(outcome instanceof Error, String(outcome));
     assert.equal(await request, outcome);
     for (const callback of callbacks) callback(new Error("late completion"));
@@ -1159,11 +830,42 @@ test("native replies keep their JSON-RPC result or error envelope", async (t) =>
     { result: { value: true } },
     { error: { code: -32601, message: "unsupported" } },
   ]) {
-    const challenge = once(rpc, "message");
+    const challenge = once(rpc, "request");
     const pending = rpc.request("fixture.request");
     const [packet] = await challenge;
     assert.equal(packet.method, "fixture.challenge");
     rpc.respond(packet.id, response);
     assert.deepEqual(await pending, { jsonrpc: "2.0", id: 100, ...response });
   }
+});
+
+test("native RPC request ids never consume a response or cross the notification boundary", async () => {
+  const rpc = transport((_frame, done) => done());
+  const ids = [], methods = [], raw = [];
+  rpc.on("request", (frame) => ids.push(frame.id));
+  rpc.on("notification", (frame) => methods.push(frame.method));
+  rpc.on("raw", (frame) => raw.push(frame));
+  const pending = rpc.request("outgoing");
+  const frames = [
+    { id: 1, method: "incoming" }, { id: 0, method: "incoming" },
+    { id: null, method: "incoming" }, { id: "one", method: "incoming" },
+    { id: false, method: "invalid" }, { id: {}, method: "invalid" },
+    { method: "update" }, { method: 1 }, {}, { id: 1, method: "", result: "invalid" },
+    { id: 1, result: "confirmed" },
+  ];
+  rpc.child.stdout.emit("data", Buffer.from(frames.map((frame) => JSON.stringify(frame) + "\n").join("")));
+  assert.equal(await pending, "confirmed");
+  assert.deepEqual(ids, [1, 0, null, "one"]);
+  assert.deepEqual(methods, ["update"]);
+  assert.deepEqual(raw, frames);
+  rpc.confirmExit(0);
+});
+
+test("the stdio transport forwards host launch notices without exposing arbitrary stderr", () => {
+  const rpc = transport(() => {});
+  const notices = [];
+  rpc.on("hostNotice", line => notices.push(line));
+  rpc.child.stderr.emit("data", Buffer.from("private\nAGENTSBRIDGE_HOST_PENDING\r\nother\n"));
+  assert.deepEqual(notices, ["AGENTSBRIDGE_HOST_PENDING"]);
+  assert.deepEqual(rpc.stderr, ["private", "other"]);
 });
